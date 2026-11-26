@@ -3,10 +3,14 @@
 //! This crate is intentionally independent of any async runtime or OS Bluetooth stack.
 
 pub mod advertising;
+#[cfg(feature = "experimental-audio")]
+pub mod audio;
 #[cfg(feature = "serde")]
 pub mod capture;
 pub mod command;
 pub mod device;
+#[cfg(feature = "nfc")]
+pub mod nfc;
 pub mod report;
 pub mod spi;
 pub mod uuid;
@@ -15,13 +19,28 @@ pub use advertising::{
     AdvertisementInfo, NINTENDO_BLE_COMPANY_ID, NINTENDO_VENDOR_ID, PID_JOYCON2_LEFT,
     PID_JOYCON2_RIGHT, PID_PROCON2, classify_advertisement,
 };
+#[cfg(feature = "experimental-audio")]
+pub use audio::{
+    AudioCodec, AudioConfig, AudioOutputFrame, HEADSET_AUDIO_EXPECTED_LEN,
+    HEADSET_JACK_FRAME_START_BIT, HEADSET_OPUS_FRAME_DURATION_MS, HEADSET_OPUS_PACKET_BYTES,
+    HEADSET_OPUS_SAMPLE_RATE_HZ, HEADSET_OPUS_SILENCE_PACKET, HEADSET_OPUS_TOC_BYTE,
+    HeadsetAudioFrame, HeadsetJackState, HeadsetOpusAssembler, MIN_PROCON2_HEADSET_REPORT_LEN,
+    OpusMicPacket, decode_procon2_headset_report, encode_ogg_opus_mono_48khz,
+};
 #[cfg(feature = "serde")]
 pub use capture::{CaptureDirection, CaptureRecord};
 pub use command::{
-    FeatureMask, HapticPreset, PlayerLedMask, build_activate_features, build_play_haptic_preset,
-    build_set_feature_mask, build_set_player_leds, build_spi_flash_read,
+    FeatureMask, HapticPreset, PlayerLedMask, VendorResponseFrame, build_activate_features,
+    build_play_haptic_preset, build_set_feature_mask, build_set_player_leds,
+    build_spi_flash_read, build_vendor_91_command,
 };
 pub use device::{Button, Buttons, Capabilities, DeviceKind, Orientation, StickRaw, StickSide};
+#[cfg(feature = "nfc")]
+pub use nfc::{
+    AmiiboId, NTAG215_PAGE_COUNT, NTAG215_PAGE_SIZE, NTAG215_TOTAL_BYTES, NTAG215_USER_END_PAGE,
+    NTAG215_USER_START_PAGE, NdefRecord, NdefTnf, NfcError, NfcProcessorState, NfcUid,
+    Ntag215Image, encode_ndef_message, parse_ndef_message,
+};
 pub use report::{
     CommonInputReport, DEFAULT_MOUSE_LIFT_THRESHOLD, DecodedInputReport, ImuRawBlock,
     ImuSampleRaw, MOTION_BLOCK_LEN, MOUSE_SURFACE_LIFTED, MotionBlockRaw, MouseRaw, PowerInfo,

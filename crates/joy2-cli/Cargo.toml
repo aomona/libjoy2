@@ -7,8 +7,8 @@ rust-version.workspace = true
 description = "Hardware probe, scanner, and live monitor CLI for libjoy2"
 
 [dependencies]
-libjoy2 = { workspace = true, features = ["ble-btleplug", "serde"] }
-joy2-protocol = { workspace = true, features = ["serde"] }
+libjoy2 = { workspace = true, features = ["ble-btleplug", "serde", "nfc", "experimental-audio"] }
+joy2-protocol = { workspace = true, features = ["serde", "nfc", "experimental-audio"] }
 clap.workspace = true
 futures.workspace = true
 hex.workspace = true

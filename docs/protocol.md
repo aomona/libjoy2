@@ -188,6 +188,20 @@ let y: u16 = ((b1 as u16) >> 4) | ((b2 as u16) << 4);
 
 実機 3 機種とも上式で `+X`=右、`+Y`=上 として整合することを確認済み。
 
+### 4C. Pro Controller 2 3.5mm ヘッドセット・オーディオ拡張 (`7492866c-...0f9`) `[実機検証済み (入力/マイク側)]`
+
+FW 2.0.0+ の Pro Controller 2 実機採取 (`491` パケット: マイク無し 3.5mm イヤホンの挿抜を 2 回実施し、1 回目は `0x05` `Headphones` 判定＋無音フレーム、2 回目は接触/検知状態によりハードウェア側が `0x07` `HeadsetWithMic` 判定へ遷移して挿抜時の電気的ポップノイズがライブエンコードされた状態) および `ffmpeg` デコード検証により、**入力通知のバイト配列・フラグ構造・音声コーデックを確定**した。なお実際の TRRS マイク付きヘッドセットでの肉声入力および出力（スピーカー再生・`00c5af5d-1964-4e30-8f51-1956f96bd280` サービス）は `[未確認・要実機検証]`。
+
+| 項目 | 値 / オフセット | 内容 / 検証ステータス |
+|---|---|---|
+| **Headset Input UUID** | `7492866c-ec3e-4619-8258-32755ffcc0f9` | **`[実機検証済み]`** プラグ未接続/検出時は 15B (`len=0`)、挿抜完了後は 65B (`len=50`) を約 `30ms` 間隔で通知 |
+| **Secondary Service** | `00c5af5d-1964-4e30-8f51-1956f96bd280` | `[GATT列挙確認済み / 機能未検証]` 特徴量 `281 (R)`, `282 (W)`, `283 (R)` |
+| **Offset `0x0C` (1B)** | `NFC State` (`0x00..=0x07`) | `[コミュニティ知見・実機では0x00確認]` `0x00=Idle` |
+| **Offset `0x0D` (1B)** | `Headset Audio State & Fragment Flag` | **`[実機検証済み]`** 下位 3bit (`raw & 0x07`): `0x00`=未接続, `0x04`=挿抜検出中 (`Detecting`), `0x05`=ヘッドホン (TRS), `0x07`=マイク付きヘッドセット (TRRS) / **bit 3 (`raw & 0x08`)**: Opus 2分割の先頭フラグ (`1`=Fragment 0, `0`=Fragment 1) |
+| **Offset `0x0E` (1B)** | `Audio Data Length` (`0x00` or `0x32`) | **`[実機検証済み]`** 未接続/`0x04` 時は `0x00`、有効時は `0x32` (50 bytes) |
+| **Offset `0x0F..`** | `Headset Audio Fragment` (50B × 2) | **`[実機検証済み]`** 連続する `packet_counter` (`Fragment 0` + `Fragment 1`) 2パケットを連結して **100B CBR RFC 6716 Opus (40 kbps / CELT-only / 48 kHz Mono / 20 ms = 960 samples / TOC=`0xF8`)** を構成。無音時は `F8 FF FE` + `0x00` パディング。macOS BLE 接続間隔 (約 30 ms) では 1 フラグメント/回のため 20ms 音声が実効約 60ms で転送される実測を確認（より短い CI が使われる本体/アダプタではリアルタイム転送想定） |
+| **Speaker Output** | `00c5af5d-...282` 等 | `[未確定・要実機検証]` ホストからの出力・制御パケット書式は未解析 |
+
 ---
 
 ## 5. 制御コマンド & 出力レポート構造
@@ -263,6 +277,16 @@ let y: u16 = ((b1 as u16) >> 4) | ((b2 as u16) << 4);
 - 初代 Switch（Bluetooth Classic HID の `0x08` Shipping Mode サブコマンド）とは異なり、Switch 2 コントローラーの BLE プロトコルには確認済みの `0x91` ソフトウェア電源オフコマンドは存在しない。
 - `libjoy2` の `sleep_and_disconnect()` は、アクティブなハプティクスシーケンスの停止・プレイヤー LED の消灯（`0x09 0x91` mask `0x00`）・入力フェイルセーフのフラッシュを実施した上で BLE GATT リンクを正常クローズし、コントローラーをハードウェア側のアイドルスリープ状態へ安全に移行させる。
 
+### 5.6 NFC / amiibo プロトコル基盤（Joy-Con 2 (R) / Pro Controller 2）`[コミュニティ知見・要実機検証]`
+
+- **入力レポート上の NFC 状態バイト**:
+  - `Joy-Con 2 (R)` (`0x08`): Byte `0x0E`
+  - `Pro Controller 2` (`0x09`): Byte `0x0D`（Headset 通知 `7492866c-...0f9` では Byte `0x0C`）
+  - `0x00 = Idle`、`0x01..=0x07` = オンボード NFC プロセッサ（NXP PN7160/PN7161 系）動作状態と報告されている。
+- **0x91 ベンダーコマンド汎用フレーム**: `[cmd, 0x91, 0x01, subcmd, 0x00, len_u16_le, 0x00, payload...]` で `649d4ac9-...` へ送信し、`c765a961-...` で応答を受信する（実機 NFC コマンド ID / subcmd 体系は `joy2-cli nfc` / `probe --raw-cmd` にて検証予定）。
+- **NTAG215 / NDEF / amiibo データ形式（標準仕様準拠）**:
+  - NTAG215 全 135 ページ × 4B = 540B（ユーザー領域ページ `4..=129` = 504B、UID 7B + BCC0/BCC1、AMIIDO モデル ID `0x54..=0x5B`、7B UID からの write password 算出、`Type 2 TLV 0x03/0xFE` および標準 `NDEF` テキスト・URI レコード）をサポート。
+
 ---
 
 ## 6. パケットキャプチャフォーマット仕様（`.jsonl`）
@@ -310,3 +334,15 @@ Step 1-1 で `joy2-cli` をビルドした直後、以下の順で **Joy-Con 2 (
 - [x] `joy2-cli monitor` ライブ実機確認（JC2 L/R 光学マウス・1D スライダー・IMU・`0x09 0x91` Player LED `0x01`・`0x0A 0x91` Haptic Preset `0x03`・`--factory-cal`）完了
 - [x] 全 3 機種での `c765a961-...` 経由 `0x02 0x91` SPI Flash 応答（`0x00013000` シリアル/VID・PID/RGB色、`0x000130A8` / `0x000130E8` 工場スティック校正、`joy2-cli info`）実機検証完了
 - [ ] **追加検証余地**: 生 5-byte LRA 連続波形 (`OUTPUT_*` / `RUMBLE_JOYCON2_L`) エンコーディング解析、90° 回転ベンチマークによるジャイロ `dps/LSB` 最終確認
+
+### 7.4 Phase 3 (NFC / Experimental Audio) 実機プローブチェックリスト（Step 3-2）
+以下は `[コミュニティ知見・要実機検証]` 項目の実機確認用チェックリストであり、実機プローブ完了後にのみ `[x]` / `[実機検証済み]` へ更新する。
+
+- [ ] **NFC プロセッサ & `0x91` コマンドプローブ** (`Joy-Con 2 (R)` / `Pro Controller 2`):
+  - [ ] `joy2-cli nfc --enable-features 0xFF`（または `0x40`）で入力レポートの `nfc_status` 変化（`Idle (0x00)` → `Active(0x01..=0x07)`）を実機確認
+  - [ ] `joy2-cli nfc --send <CMD:SUBCMD[:HEX]>` および `joy2-cli probe --subscribe-all --raw-cmd <HEX>` で `COMMAND_RESPONSE` (`c765a961-...`) 応答フレーム形式と NFC ポーリング / NTAG215 読み取り用 `cmd`/`subcmd` を特定
+  - [ ] 実機取得した amiibo / NFC タグの NTAG215 540B ダンプ（個人シリアル・実タグ固有データは除外）で `joy2-cli nfc --parse-dump <PATH>` 動作を確認
+- [ ] **Experimental Headset Audio** (`Pro Controller 2` FW 2.0.0+):
+  - [x] `7492866c-ec3e-4619-8258-32755ffcc0f9` 通知の実機確認および 3.5mm プラグ挿抜時のオフセット `0x0D` (`0x00`/`0x04`/`0x05`/`0x07` + `bit 3 = 0x08` フラグメント先頭ビット)・`0x0E` (`0x32` = 50B) を実機確定
+  - [x] 採取フレーム (`0x07`/`0x0F` 検知時の挿抜ノイズ過渡応答) 50B×2 = 100B を **CBR 48 kHz Mono 20 ms RFC 6716 Opus (`TOC 0xF8`, 無音 `F8 FF FE`)** と特定し、`ffmpeg` デコードおよび `joy2-cli audio --record-opus` 実装完了（実際の TRRS マイク付きヘッドセットでの音声入力確認は未実施）
+  - [ ] スピーカー出力側 (`00c5af5d-...` / `AudioOutputFrame`) の送信先および書式の実機解析

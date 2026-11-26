@@ -1,6 +1,10 @@
 //! Controller lifecycle, background actor loop, snapshot watch, and event streaming.
 
+#[cfg(feature = "experimental-audio")]
+use crate::audio::{AudioEvent, AudioSession};
 use crate::error::Joy2Error;
+#[cfg(feature = "nfc")]
+use crate::nfc::{NfcEvent, NfcSession};
 use crate::profile::ControllerProfile;
 use crate::transport::{BleConnection, CharProperties, DeviceId, WriteMode};
 use futures::StreamExt;
@@ -11,13 +15,21 @@ use joy2_input::{
     InputPipelineConfig, InputSnapshot, MouseConfig, Orientation, SpiFlashResponse,
     StickCalibration, StickSide,
 };
+#[cfg(feature = "experimental-audio")]
+use joy2_protocol::uuid::INPUT_PROCON2_HEADSET;
 use joy2_protocol::uuid::{COMMAND_RESPONSE, COMMAND_WRITE, output_uuid_for};
+#[cfg(feature = "experimental-audio")]
+use joy2_protocol::{
+    AudioConfig, HeadsetJackState, HeadsetOpusAssembler, decode_procon2_headset_report,
+};
+#[cfg(feature = "nfc")]
+use joy2_protocol::NfcProcessorState;
 use joy2_protocol::{
     Capabilities, DecodedInputReport, DeviceKind, FeatureMask, HapticPreset, PlayerLedMask,
     PowerInfo, SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL,
     SPI_ADDR_SECONDARY_STICK_CAL, SPI_LEN_FACTORY_DEVICE_INFO, SPI_LEN_STICK_CAL_READ,
-    build_activate_features, build_play_haptic_preset, build_set_feature_mask,
-    build_set_player_leds, build_spi_flash_read, decode_input_report,
+    VendorResponseFrame, build_activate_features, build_play_haptic_preset, build_set_feature_mask,
+    build_set_player_leds, build_spi_flash_read, build_vendor_91_command, decode_input_report,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -466,6 +478,18 @@ pub struct FactoryStickCalibrations {
 pub(crate) type ReconnectFn =
     Arc<dyn Fn() -> BoxFuture<'static, Result<Box<dyn BleConnection>, Joy2Error>> + Send + Sync>;
 
+enum PendingCommandReply {
+    Spi {
+        address: u32,
+        reply: oneshot::Sender<Result<SpiFlashResponse, Joy2Error>>,
+    },
+    Vendor {
+        cmd: u8,
+        subcmd: u8,
+        reply: oneshot::Sender<Result<VendorResponseFrame, Joy2Error>>,
+    },
+}
+
 enum ActorCommand {
     Write {
         char_uuid: Uuid,
@@ -491,6 +515,16 @@ enum ActorCommand {
         address: u32,
         length: u8,
         reply: oneshot::Sender<Result<SpiFlashResponse, Joy2Error>>,
+    },
+    SendVendorCommand {
+        cmd: u8,
+        subcmd: u8,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<VendorResponseFrame, Joy2Error>>,
+    },
+    #[cfg(feature = "experimental-audio")]
+    EnableHeadsetAudio {
+        reply: oneshot::Sender<Result<(), Joy2Error>>,
     },
     SetStickCalibration {
         side: StickSide,
@@ -534,6 +568,14 @@ pub struct Controller {
     snapshot_rx: watch::Receiver<ControllerSnapshot>,
     event_tx: broadcast::Sender<ControllerEvent>,
     cmd_tx: mpsc::Sender<ActorCommand>,
+    #[cfg(feature = "nfc")]
+    nfc_state_rx: watch::Receiver<NfcProcessorState>,
+    #[cfg(feature = "nfc")]
+    nfc_tx: broadcast::Sender<NfcEvent>,
+    #[cfg(feature = "experimental-audio")]
+    audio_jack_rx: watch::Receiver<HeadsetJackState>,
+    #[cfg(feature = "experimental-audio")]
+    audio_tx: broadcast::Sender<AudioEvent>,
 }
 
 impl Controller {
@@ -543,6 +585,8 @@ impl Controller {
         kind: DeviceKind,
         input_uuid: Uuid,
         has_command_response: bool,
+        #[cfg_attr(not(feature = "experimental-audio"), allow(unused_variables))]
+        has_headset_input: bool,
         conn: Box<dyn BleConnection>,
         config: ControllerConfig,
         reconnect_fn: Option<ReconnectFn>,
@@ -559,6 +603,15 @@ impl Controller {
             broadcast::channel(config.event_channel_capacity.max(16));
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
 
+        #[cfg(feature = "nfc")]
+        let (nfc_state_tx, nfc_state_rx) = watch::channel(NfcProcessorState::Idle);
+        #[cfg(feature = "nfc")]
+        let (nfc_tx, _) = broadcast::channel(64);
+        #[cfg(feature = "experimental-audio")]
+        let (audio_jack_tx, audio_jack_rx) = watch::channel(HeadsetJackState::Disconnected);
+        #[cfg(feature = "experimental-audio")]
+        let (audio_tx, _) = broadcast::channel(256);
+
         let handle = Self {
             id: id.clone(),
             kind,
@@ -567,6 +620,14 @@ impl Controller {
             snapshot_rx,
             event_tx: event_tx.clone(),
             cmd_tx,
+            #[cfg(feature = "nfc")]
+            nfc_state_rx,
+            #[cfg(feature = "nfc")]
+            nfc_tx: nfc_tx.clone(),
+            #[cfg(feature = "experimental-audio")]
+            audio_jack_rx,
+            #[cfg(feature = "experimental-audio")]
+            audio_tx: audio_tx.clone(),
         };
 
         tokio::spawn(run_controller_actor(
@@ -574,6 +635,7 @@ impl Controller {
             kind,
             input_uuid,
             has_command_response,
+            has_headset_input,
             conn,
             pipeline,
             config,
@@ -581,6 +643,14 @@ impl Controller {
             snapshot_tx,
             event_tx,
             cmd_rx,
+            #[cfg(feature = "nfc")]
+            nfc_state_tx,
+            #[cfg(feature = "nfc")]
+            nfc_tx,
+            #[cfg(feature = "experimental-audio")]
+            audio_jack_tx,
+            #[cfg(feature = "experimental-audio")]
+            audio_tx,
         ));
 
         (handle, initial_event_rx)
@@ -861,6 +931,78 @@ impl Controller {
             .await
     }
 
+    /// Sends a generic `0x91` vendor command (`cmd`, `subcmd`, `payload`) on [`COMMAND_WRITE`]
+    /// and awaits the matching [`VendorResponseFrame`] notification on [`COMMAND_RESPONSE`]
+    /// (with a 2-second timeout).
+    pub async fn send_vendor_91_command(
+        &self,
+        cmd: u8,
+        subcmd: u8,
+        payload: &[u8],
+    ) -> Result<VendorResponseFrame, Joy2Error> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::SendVendorCommand {
+                cmd,
+                subcmd,
+                payload: payload.to_vec(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        tokio::time::timeout(Duration::from_secs(2), reply_rx)
+            .await
+            .map_err(|_| {
+                Joy2Error::Timeout(format!(
+                    "vendor 0x91 command timed out (cmd={cmd:#04x}, subcmd={subcmd:#04x})"
+                ))
+            })?
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
+    }
+
+    /// Opens an [`NfcSession`] handle to monitor NFC processor states and send raw `0x91` tag
+    /// commands (`Joy-Con 2 (R)` and `Pro Controller 2` only).
+    #[cfg(feature = "nfc")]
+    pub fn nfc(&self) -> Result<NfcSession, Joy2Error> {
+        if !self.capabilities.has_nfc {
+            return Err(Joy2Error::UnsupportedCapability("nfc"));
+        }
+        Ok(NfcSession::new(
+            self.clone(),
+            self.nfc_state_rx.clone(),
+            self.nfc_tx.clone(),
+        ))
+    }
+
+    /// Opens an experimental [`AudioSession`] handle for Pro Controller 2 3.5mm headset audio.
+    #[cfg(feature = "experimental-audio")]
+    pub fn audio(&self) -> Result<AudioSession, Joy2Error> {
+        if !self.capabilities.has_audio_jack {
+            return Err(Joy2Error::UnsupportedCapability("audio_jack"));
+        }
+        Ok(AudioSession::new(
+            self.clone(),
+            self.audio_jack_rx.clone(),
+            self.audio_tx.clone(),
+            AudioConfig::default(),
+        ))
+    }
+
+    #[cfg(feature = "experimental-audio")]
+    pub(crate) async fn enable_headset_audio_stream(&self) -> Result<(), Joy2Error> {
+        if !self.capabilities.has_audio_jack {
+            return Err(Joy2Error::UnsupportedCapability("audio_jack"));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::EnableHeadsetAudio { reply: reply_tx })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
+    }
+
     /// Re-zeros the IMU attitude processor around the current physical controller orientation.
     pub async fn recenter_imu(&self) -> Result<(), Joy2Error> {
         if !self.capabilities.has_imu {
@@ -954,6 +1096,8 @@ async fn run_controller_actor(
     kind: DeviceKind,
     input_uuid: Uuid,
     has_command_response: bool,
+    #[cfg_attr(not(feature = "experimental-audio"), allow(unused_variables))]
+    initial_headset_input: bool,
     mut conn: Box<dyn BleConnection>,
     mut pipeline: InputPipeline,
     config: ControllerConfig,
@@ -961,14 +1105,23 @@ async fn run_controller_actor(
     snapshot_tx: watch::Sender<ControllerSnapshot>,
     event_tx: broadcast::Sender<ControllerEvent>,
     mut cmd_rx: mpsc::Receiver<ActorCommand>,
+    #[cfg(feature = "nfc")] nfc_state_tx: watch::Sender<NfcProcessorState>,
+    #[cfg(feature = "nfc")] nfc_tx: broadcast::Sender<NfcEvent>,
+    #[cfg(feature = "experimental-audio")] audio_jack_tx: watch::Sender<HeadsetJackState>,
+    #[cfg(feature = "experimental-audio")] audio_tx: broadcast::Sender<AudioEvent>,
 ) {
     let start = Instant::now();
     let mut conn_state = ConnectionState::Connected;
     let mut last_power: Option<PowerInfo> = None;
     let mut active_feature_mask = config.feature_mask;
     let mut cmd_response_subscribed = has_command_response;
-    let mut pending_spi: VecDeque<(u32, oneshot::Sender<Result<SpiFlashResponse, Joy2Error>>)> =
-        VecDeque::new();
+    #[cfg(feature = "experimental-audio")]
+    let mut has_headset_input = initial_headset_input;
+    #[cfg(feature = "experimental-audio")]
+    let mut headset_stream_enabled = false;
+    #[cfg(feature = "experimental-audio")]
+    let mut opus_assembler = HeadsetOpusAssembler::new();
+    let mut pending_cmds: VecDeque<PendingCommandReply> = VecDeque::new();
     let mut haptic_queue: VecDeque<(HapticPreset, Duration)> = VecDeque::new();
     let mut next_haptic_at: Option<Instant> = None;
     let mut led_pattern: Option<PlayerLedPattern> = None;
@@ -1014,39 +1167,91 @@ async fn run_controller_actor(
                         break;
                     };
                     if pkt.characteristic == COMMAND_RESPONSE {
-                        match SpiFlashResponse::parse(&pkt.payload) {
-                            Ok(resp) => {
-                                if let Some(pos) =
-                                    pending_spi.iter().position(|(addr, _)| *addr == resp.address)
-                                    && let Some((_, tx)) = pending_spi.remove(pos)
+                        if let Ok(spi_resp) = SpiFlashResponse::parse(&pkt.payload)
+                            && let Some(pos) = pending_cmds.iter().position(|entry| {
+                                matches!(entry, PendingCommandReply::Spi { address, .. } if *address == spi_resp.address)
+                            })
+                            && let Some(PendingCommandReply::Spi { reply, .. }) = pending_cmds.remove(pos)
+                        {
+                            let _ = reply.send(Ok(spi_resp));
+                            continue;
+                        }
+
+                        match VendorResponseFrame::parse(&pkt.payload) {
+                            Ok(vendor_resp) => {
+                                if let Some(pos) = pending_cmds.iter().position(|entry| {
+                                    matches!(entry, PendingCommandReply::Vendor { cmd, subcmd, .. } if *cmd == vendor_resp.cmd && *subcmd == vendor_resp.subcmd)
+                                }) && let Some(PendingCommandReply::Vendor { reply, .. }) = pending_cmds.remove(pos)
                                 {
-                                    let _ = tx.send(Ok(resp));
+                                    let _ = reply.send(Ok(vendor_resp));
                                 }
                             }
                             Err(err) => {
-                                debug!(id = %id, "ignored non-SPI response on COMMAND_RESPONSE: {err}");
+                                debug!(id = %id, "ignored unrecognized COMMAND_RESPONSE packet: {err}");
                             }
                         }
                         continue;
                     }
+
                     let now_us = start.elapsed().as_micros() as u64;
+                    #[cfg(feature = "experimental-audio")]
+                    if pkt.characteristic == INPUT_PROCON2_HEADSET {
+                        match decode_procon2_headset_report(&pkt.payload) {
+                            Ok((decoded, audio_frame)) => {
+                                let prev_jack = *audio_jack_tx.borrow();
+                                if prev_jack != audio_frame.jack_state {
+                                    let _ = audio_jack_tx.send(audio_frame.jack_state);
+                                    let _ = audio_tx.send(AudioEvent::JackStateChanged {
+                                        previous: prev_jack,
+                                        current: audio_frame.jack_state,
+                                    });
+                                }
+                                let assembled_opus = opus_assembler.push_fragment(&audio_frame);
+                                let _ = audio_tx.send(AudioEvent::MicFrameReceived(audio_frame));
+                                if let Some(opus_pkt) = assembled_opus {
+                                    let _ = audio_tx.send(AudioEvent::OpusPacketReceived(opus_pkt));
+                                }
+
+                                #[cfg(feature = "nfc")]
+                                update_nfc_processor_state(&decoded, &nfc_state_tx, &nfc_tx);
+
+                                dispatch_decoded_report(
+                                    pkt.characteristic,
+                                    kind,
+                                    conn_state,
+                                    now_us,
+                                    decoded,
+                                    config.emit_raw_reports,
+                                    &mut last_power,
+                                    &mut pipeline,
+                                    &snapshot_tx,
+                                    &event_tx,
+                                );
+                            }
+                            Err(err) => {
+                                warn!(id = %id, char = %pkt.characteristic, "ignored malformed headset packet: {err}");
+                            }
+                        }
+                        continue;
+                    }
+
                     match decode_input_report(pkt.characteristic, kind, &pkt.payload) {
                         Ok(decoded) => {
-                            if last_power != Some(decoded.power) {
-                                last_power = Some(decoded.power);
-                                let _ = event_tx.send(ControllerEvent::PowerUpdated(decoded.power));
-                            }
-                            if config.emit_raw_reports {
-                                let _ = event_tx.send(ControllerEvent::RawReport {
-                                    characteristic: pkt.characteristic,
-                                    report: decoded,
-                                    timestamp_us: now_us,
-                                });
-                            }
-                            for ev in pipeline.process_report(now_us, &decoded) {
-                                let _ = event_tx.send(ControllerEvent::Input(ev));
-                            }
-                            publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
+                            #[cfg(feature = "nfc")]
+                            update_nfc_processor_state(&decoded, &nfc_state_tx, &nfc_tx);
+
+                            dispatch_decoded_report(
+                                pkt.characteristic,
+                                kind,
+                                conn_state,
+                                now_us,
+                                decoded,
+                                config.emit_raw_reports,
+                                &mut last_power,
+                                &mut pipeline,
+                                &snapshot_tx,
+                                &event_tx,
+                            );
                         }
                         Err(err) => {
                             warn!(id = %id, char = %pkt.characteristic, "ignored malformed/unsupported packet: {err}");
@@ -1179,11 +1384,43 @@ async fn run_controller_actor(
                             } else {
                                 let frame = build_spi_flash_read(address, length);
                                 match conn.write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse).await {
-                                    Ok(()) => pending_spi.push_back((address, reply)),
+                                    Ok(()) => pending_cmds.push_back(PendingCommandReply::Spi {
+                                        address,
+                                        reply,
+                                    }),
                                     Err(err) => {
                                         let _ = reply.send(Err(err));
                                     }
                                 }
+                            }
+                        }
+                        ActorCommand::SendVendorCommand { cmd, subcmd, payload, reply } => {
+                            if !cmd_response_subscribed {
+                                let _ = reply.send(Err(Joy2Error::UnsupportedCapability("command_response")));
+                            } else {
+                                let frame = build_vendor_91_command(cmd, subcmd, &payload);
+                                match conn.write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse).await {
+                                    Ok(()) => pending_cmds.push_back(PendingCommandReply::Vendor {
+                                        cmd,
+                                        subcmd,
+                                        reply,
+                                    }),
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err));
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(feature = "experimental-audio")]
+                        ActorCommand::EnableHeadsetAudio { reply } => {
+                            if !has_headset_input {
+                                let _ = reply.send(Err(Joy2Error::UnsupportedCapability("procon2_headset_gatt")));
+                            } else {
+                                let res = conn.subscribe(INPUT_PROCON2_HEADSET).await;
+                                if res.is_ok() {
+                                    headset_stream_enabled = true;
+                                }
+                                let _ = reply.send(res);
                             }
                         }
                         ActorCommand::SetStickCalibration { side, calibration } => {
@@ -1221,10 +1458,21 @@ async fn run_controller_actor(
         haptic_queue.clear();
         next_haptic_at = None;
         next_led_at = None;
-        while let Some((_, tx)) = pending_spi.pop_front() {
-            let _ = tx.send(Err(Joy2Error::Disconnected(
-                "disconnected while awaiting SPI response".into(),
-            )));
+        #[cfg(feature = "experimental-audio")]
+        opus_assembler.reset();
+        while let Some(entry) = pending_cmds.pop_front() {
+            match entry {
+                PendingCommandReply::Spi { reply, .. } => {
+                    let _ = reply.send(Err(Joy2Error::Disconnected(
+                        "disconnected while awaiting SPI response".into(),
+                    )));
+                }
+                PendingCommandReply::Vendor { reply, .. } => {
+                    let _ = reply.send(Err(Joy2Error::Disconnected(
+                        "disconnected while awaiting vendor response".into(),
+                    )));
+                }
+            }
         }
 
         let now_us = start.elapsed().as_micros() as u64;
@@ -1303,6 +1551,13 @@ async fn run_controller_actor(
                         Some(ActorCommand::ReadSpiFlash { reply, .. }) => {
                             let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
                         }
+                        Some(ActorCommand::SendVendorCommand { reply, .. }) => {
+                            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
+                        }
+                        #[cfg(feature = "experimental-audio")]
+                        Some(ActorCommand::EnableHeadsetAudio { reply }) => {
+                            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
+                        }
                         Some(ActorCommand::StopHaptics) => {
                             haptic_queue.clear();
                             next_haptic_at = None;
@@ -1344,6 +1599,19 @@ async fn run_controller_actor(
                         } else {
                             false
                         };
+                        #[cfg(feature = "experimental-audio")]
+                        let has_headset = profile
+                            .find_characteristic(INPUT_PROCON2_HEADSET)
+                            .is_some_and(|ch| {
+                                ch.properties.contains(CharProperties::NOTIFY)
+                                    || ch.properties.contains(CharProperties::INDICATE)
+                            });
+                        #[cfg(not(feature = "experimental-audio"))]
+                        let has_headset = false;
+                        #[cfg(feature = "experimental-audio")]
+                        if headset_stream_enabled && has_headset {
+                            new_conn.subscribe(INPUT_PROCON2_HEADSET).await?;
+                        }
                         if let Some(mask) = active_feature_mask {
                             if profile.find_characteristic(COMMAND_WRITE).is_none() {
                                 return Err(Joy2Error::HandshakeFailed(format!(
@@ -1358,13 +1626,19 @@ async fn run_controller_actor(
                             .await?;
                         }
                         let stream = new_conn.notifications().await?;
-                        Ok::<_, Joy2Error>((has_resp, stream))
+                        Ok::<_, Joy2Error>((has_resp, has_headset, stream))
                     }
                     .await;
 
                     match init_res {
-                        Ok((has_resp, new_stream)) => {
+                        Ok((has_resp, has_headset, new_stream)) => {
                             cmd_response_subscribed = has_resp;
+                            #[cfg(feature = "experimental-audio")]
+                            {
+                                has_headset_input = has_headset;
+                            }
+                            #[cfg(not(feature = "experimental-audio"))]
+                            let _ = has_headset;
                             conn = new_conn;
                             notif_stream = new_stream;
                             if let Some(pat) = led_pattern {
@@ -1401,6 +1675,55 @@ async fn run_controller_actor(
             attempt += 1;
         }
     }
+}
+
+#[cfg(feature = "nfc")]
+fn update_nfc_processor_state(
+    decoded: &DecodedInputReport,
+    nfc_state_tx: &watch::Sender<NfcProcessorState>,
+    nfc_tx: &broadcast::Sender<NfcEvent>,
+) {
+    if let Some(raw_nfc) = decoded.nfc_status {
+        let next = NfcProcessorState::from_raw(raw_nfc);
+        let prev = *nfc_state_tx.borrow();
+        if prev != next {
+            let _ = nfc_state_tx.send(next);
+            let _ = nfc_tx.send(NfcEvent::ProcessorStateChanged {
+                previous: prev,
+                current: next,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_decoded_report(
+    characteristic: Uuid,
+    kind: DeviceKind,
+    conn_state: ConnectionState,
+    now_us: u64,
+    decoded: DecodedInputReport,
+    emit_raw_reports: bool,
+    last_power: &mut Option<PowerInfo>,
+    pipeline: &mut InputPipeline,
+    snapshot_tx: &watch::Sender<ControllerSnapshot>,
+    event_tx: &broadcast::Sender<ControllerEvent>,
+) {
+    if *last_power != Some(decoded.power) {
+        *last_power = Some(decoded.power);
+        let _ = event_tx.send(ControllerEvent::PowerUpdated(decoded.power));
+    }
+    if emit_raw_reports {
+        let _ = event_tx.send(ControllerEvent::RawReport {
+            characteristic,
+            report: decoded,
+            timestamp_us: now_us,
+        });
+    }
+    for ev in pipeline.process_report(now_us, &decoded) {
+        let _ = event_tx.send(ControllerEvent::Input(ev));
+    }
+    publish_snapshot(kind, conn_state, pipeline, snapshot_tx);
 }
 
 fn transition_state(

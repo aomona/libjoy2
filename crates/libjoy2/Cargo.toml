@@ -11,6 +11,8 @@ default = ["ble-btleplug"]
 ble-btleplug = ["dep:btleplug"]
 serde = ["joy2-protocol/serde", "joy2-input/serde", "dep:serde", "dep:serde_json"]
 mock = ["serde"]
+nfc = ["joy2-protocol/nfc"]
+experimental-audio = ["joy2-protocol/experimental-audio"]
 
 [dependencies]
 joy2-protocol.workspace = true
@@ -32,3 +34,11 @@ joy2-protocol = { path = "../joy2-protocol", features = ["serde"] }
 [[test]]
 name = "replay_e2e"
 required-features = ["mock"]
+
+[[test]]
+name = "phase3_multi_e2e"
+required-features = ["mock"]
+
+[[test]]
+name = "phase3_nfc_audio_e2e"
+required-features = ["mock", "nfc", "experimental-audio"]

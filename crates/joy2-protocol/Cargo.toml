@@ -9,6 +9,8 @@ description = "Pure protocol definitions, GATT UUIDs, and binary decoders for Ni
 [features]
 default = []
 serde = ["dep:serde", "dep:serde_json", "uuid/serde", "bitflags/serde"]
+nfc = []
+experimental-audio = []
 
 [dependencies]
 bitflags.workspace = true

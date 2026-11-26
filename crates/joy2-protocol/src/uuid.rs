@@ -18,6 +18,21 @@ pub const INPUT_JOYCON2_R: Uuid = uuid!("d5a9e01e-2ffc-4cca-b20c-8b67142bf442");
 /// Pro Controller 2 specific input notification characteristic (Report `0x09`, verified).
 pub const INPUT_PROCON2: Uuid = uuid!("7492866c-ec3e-4619-8258-32755ffcc0f8");
 
+/// Pro Controller 2 extended input + headset audio notification characteristic (`[コミュニティ知見]`, FW 2.0.0+).
+pub const INPUT_PROCON2_HEADSET: Uuid = uuid!("7492866c-ec3e-4619-8258-32755ffcc0f9");
+
+/// Secondary GATT service present on Switch 2 controllers (associated with headset audio endpoints on ProCon 2).
+pub const HEADSET_AUDIO_SERVICE: Uuid = uuid!("00c5af5d-1964-4e30-8f51-1956f96bd280");
+
+/// Secondary audio service characteristic 1 (`READ`).
+pub const HEADSET_AUDIO_CHAR_1: Uuid = uuid!("00c5af5d-1964-4e30-8f51-1956f96bd281");
+
+/// Secondary audio service characteristic 2 (`WRITE`).
+pub const HEADSET_AUDIO_CHAR_2: Uuid = uuid!("00c5af5d-1964-4e30-8f51-1956f96bd282");
+
+/// Secondary audio service characteristic 3 (`READ`).
+pub const HEADSET_AUDIO_CHAR_3: Uuid = uuid!("00c5af5d-1964-4e30-8f51-1956f96bd283");
+
 /// Command write characteristic (`WriteWithoutResponse`).
 pub const COMMAND_WRITE: Uuid = uuid!("649d4ac9-8eb7-4e6c-af44-1ea54fe5f005");
 
@@ -44,12 +59,13 @@ pub const OUTPUT_GC: Uuid = uuid!("af95885e-44b3-4a24-9cf0-483cc129469a");
 
 /// Returns all known Switch 2 input notification characteristic UUIDs.
 #[must_use]
-pub const fn known_input_uuids() -> [Uuid; 4] {
+pub const fn known_input_uuids() -> [Uuid; 5] {
     [
         INPUT_COMMON,
         INPUT_JOYCON2_L,
         INPUT_JOYCON2_R,
         INPUT_PROCON2,
+        INPUT_PROCON2_HEADSET,
     ]
 }
 
@@ -77,7 +93,7 @@ pub fn kind_from_input_uuid(uuid: Uuid) -> DeviceKind {
         DeviceKind::JoyCon2Left
     } else if uuid == INPUT_JOYCON2_R {
         DeviceKind::JoyCon2Right
-    } else if uuid == INPUT_PROCON2 {
+    } else if uuid == INPUT_PROCON2 || uuid == INPUT_PROCON2_HEADSET {
         DeviceKind::ProController2
     } else {
         DeviceKind::Unknown
@@ -105,7 +121,7 @@ pub fn infer_kind_from_characteristics(uuids: &[Uuid]) -> DeviceKind {
         DeviceKind::JoyCon2Left
     } else if uuids.contains(&INPUT_JOYCON2_R) {
         DeviceKind::JoyCon2Right
-    } else if uuids.contains(&INPUT_PROCON2) {
+    } else if uuids.contains(&INPUT_PROCON2) || uuids.contains(&INPUT_PROCON2_HEADSET) {
         DeviceKind::ProController2
     } else if uuids.contains(&OUTPUT_JOYCON2_L) || uuids.contains(&RUMBLE_JOYCON2_L) {
         DeviceKind::JoyCon2Left
@@ -162,6 +178,15 @@ mod tests {
         assert_eq!(output_uuid_for(DeviceKind::ProController2), Some(OUTPUT_PROCON2));
         assert!(is_known_input_uuid(INPUT_COMMON));
         assert!(is_known_input_uuid(INPUT_PROCON2));
+        assert!(is_known_input_uuid(INPUT_PROCON2_HEADSET));
+        assert_eq!(
+            kind_from_input_uuid(INPUT_PROCON2_HEADSET),
+            DeviceKind::ProController2
+        );
+        assert_eq!(
+            infer_kind_from_characteristics(&[INPUT_PROCON2_HEADSET]),
+            DeviceKind::ProController2
+        );
         assert!(!is_known_input_uuid(COMMAND_WRITE));
         assert!(!is_known_input_uuid(COMMAND_RESPONSE));
     }

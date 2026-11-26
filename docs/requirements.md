@@ -268,7 +268,7 @@
 ### Phase 3: 全機能パリティ・マルチデバイス・エコシステム展開
 - [ ] Joy-Con 2 (R) / Pro Controller 2 の NFC / amiibo 読み書きが動作する。
 - [ ] Pro Controller 2 の 3.5mm オーディオ入出力が実験的 feature としてプロトコル仕様に準拠し動作する。
-- [ ] 複数台同時接続および Joy-Con 2 (L)+(R) 仮想ペア統合（Charging Grip GL/GR 含む）が動作する。
+- [x] 複数台同時接続および Joy-Con 2 (L)+(R) 仮想ペア統合（Charging Grip GL/GR 含む）が動作する。
 - [ ] USB 有線トランスポートおよび `libjoy2-ffi`（C ABI）が提供され、他言語からの呼び出しサンプルが動作する。
 
 ---

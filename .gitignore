@@ -1,4 +1,5 @@
 /target
 captures/
+sandbox/
 .DS_Store
 **/*.rs.bk

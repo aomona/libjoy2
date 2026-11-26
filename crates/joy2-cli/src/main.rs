@@ -1,19 +1,25 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use futures::StreamExt;
 use joy2_protocol::uuid::{
-    COMMAND_RESPONSE, COMMAND_WRITE, LARGE_COMMAND_WRITE, PRIMARY_SERVICE, RUMBLE_JOYCON2_L,
-    infer_kind_from_characteristics, is_known_input_uuid, output_uuid_for,
+    COMMAND_RESPONSE, COMMAND_WRITE, HEADSET_AUDIO_CHAR_1, HEADSET_AUDIO_CHAR_2,
+    HEADSET_AUDIO_CHAR_3, HEADSET_AUDIO_SERVICE, INPUT_PROCON2_HEADSET, LARGE_COMMAND_WRITE,
+    PRIMARY_SERVICE, RUMBLE_JOYCON2_L, infer_kind_from_characteristics, is_known_input_uuid,
+    output_uuid_for,
 };
 use joy2_protocol::{
-    CaptureDirection, CaptureRecord, CommonInputReport, DeviceKind, FeatureMask,
-    build_activate_features, build_set_feature_mask, build_spi_flash_read, decode_input_report,
+    CaptureDirection, CaptureRecord, CommonInputReport, DeviceKind, FeatureMask, NdefRecord,
+    NfcUid, Ntag215Image, VendorResponseFrame, build_activate_features, build_set_feature_mask,
+    build_spi_flash_read, decode_input_report, decode_procon2_headset_report,
+    encode_ogg_opus_mono_48khz, parse_ndef_message,
 };
 use libjoy2::transport::btleplug::BtleplugTransport;
 use libjoy2::{
-    BleConnection, BleScanner, Button, Buttons, CharProperties, ChordMode, ChordRule,
-    ConnectionState, ControllerConfig, ControllerEvent, DiscoveredDevice, GattProfile,
-    GestureConfig, HapticPattern, ImuConfig, InputEvent, Joy2Error, Joy2Manager, MouseAxisLock,
-    MouseConfig, Orientation, PlayerLedMask, PlayerLedPattern, ScanFilter, Transport, WriteMode,
+    AudioEvent, BleConnection, BleScanner, Button, Buttons, CharProperties, ChordMode, ChordRule,
+    ConnectionState, Controller, ControllerConfig, ControllerEvent, DiscoveredDevice, GattProfile,
+    GestureConfig, HapticPattern, HeadsetJackState, ImuConfig, InputEvent, Joy2Error, Joy2Manager,
+    MouseAxisLock, MouseConfig, NfcEvent, Orientation, PairConnectionState, PairSide,
+    PairedConfig, PairedEvent, PairedJoyCon2, PlayerLedMask, PlayerLedPattern, ScanFilter,
+    Transport, WriteMode,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -82,6 +88,9 @@ enum Commands {
         /// Send `0x02 0x91` SPI flash read command(s) as `ADDR:LEN` hex pairs (e.g. `0x13000:0x40`)
         #[arg(long = "spi-read")]
         spi_reads: Vec<String>,
+        /// Send raw hex byte payload(s) directly to `COMMAND_WRITE` (`649d4ac9-...`)
+        #[arg(long = "raw-cmd")]
+        raw_cmds: Vec<String>,
         /// Only print notifications when non-counter bytes change relative to previous packet
         #[arg(long)]
         diff_only: bool,
@@ -155,6 +164,90 @@ enum Commands {
         #[arg(long)]
         save_profile: Option<PathBuf>,
     },
+    /// Connect to one Joy-Con 2 (L) and one Joy-Con 2 (R) simultaneously as a single virtual pair
+    Pair {
+        /// Optional Left Joy-Con 2 ID (or unique prefix) from `joy2-cli scan`
+        #[arg(long)]
+        left_id: Option<String>,
+        /// Optional Right Joy-Con 2 ID (or unique prefix) from `joy2-cli scan`
+        #[arg(long)]
+        right_id: Option<String>,
+        /// BLE scan timeout in seconds when locating controllers
+        #[arg(long, default_value_t = 5)]
+        scan_timeout: u64,
+        /// Enable IMU and optical mouse sensors on both halves
+        #[arg(long)]
+        sensors: bool,
+        /// Enable 1D auto-dominant mouse slider mode on both halves
+        #[arg(long)]
+        mouse_slider: bool,
+        /// Read and apply factory stick calibrations from both halves via SPI flash
+        #[arg(long)]
+        factory_cal: bool,
+        /// Set 4-bit player LED mask (hex, e.g. 0x01..=0x0F) on both halves
+        #[arg(long)]
+        leds: Option<String>,
+        /// Blink player LEDs at 400ms on both halves
+        #[arg(long)]
+        blink_leds: bool,
+        /// Trigger double-tap HD Rumble 2 confirmation on both halves
+        #[arg(long)]
+        double_tap_rumble: bool,
+        /// Expose Charging Grip rear GL/GR capabilities on the virtual pair
+        #[arg(long)]
+        charging_grip: bool,
+        /// Print continuous analog stick movement events
+        #[arg(long)]
+        show_sticks: bool,
+        /// Minimum interval in milliseconds between printed [L-IMU]/[R-IMU] lines
+        #[arg(long, default_value_t = 250)]
+        imu_interval_ms: u64,
+    },
+    /// Probe NFC processor state (Joy-Con 2 (R) / ProCon 2), send raw 0x91 vendor commands, or parse a 540-byte NTAG215 dump
+    Nfc {
+        /// Optional device ID (or unique prefix) from `joy2-cli scan`
+        #[arg(long)]
+        id: Option<String>,
+        /// BLE scan timeout in seconds when locating the target device
+        #[arg(long, default_value_t = 5)]
+        scan_timeout: u64,
+        /// Parse an offline 540-byte NTAG215 / amiibo binary dump without connecting over BLE
+        #[arg(long)]
+        parse_dump: Option<PathBuf>,
+        /// Activate feature mask (hex, e.g. `0xFF` or `0x40`) before probing NFC state
+        #[arg(long)]
+        enable_features: Option<String>,
+        /// Send raw `0x91` vendor command(s) formatted as `CMD:SUBCMD[:HEX_PAYLOAD]` (e.g. `0x04:0x01:0102`)
+        #[arg(long = "send")]
+        send_cmds: Vec<String>,
+        /// Optional monitor duration in seconds (defaults to running until Ctrl-C)
+        #[arg(long)]
+        duration: Option<u64>,
+    },
+    /// Probe Pro Controller 2 (FW 2.0.0+) experimental 3.5mm headset jack & audio stream
+    Audio {
+        /// Optional device ID (or unique prefix) from `joy2-cli scan`
+        #[arg(long)]
+        id: Option<String>,
+        /// BLE scan timeout in seconds when locating the target device
+        #[arg(long, default_value_t = 5)]
+        scan_timeout: u64,
+        /// Optional feature activation mask (hex, e.g. `0xFF`) in addition to subscribing to `7492866c-...`
+        #[arg(long)]
+        enable_features: Option<String>,
+        /// Optional JSONL capture output file path for raw 50B headset audio fragments
+        #[arg(long)]
+        capture: Option<PathBuf>,
+        /// Optional Ogg Opus (`.opus`, 48 kHz mono) file path to save assembled TRRS microphone packets
+        #[arg(long)]
+        record_opus: Option<PathBuf>,
+        /// Optional monitor duration in seconds (defaults to running until Ctrl-C)
+        #[arg(long)]
+        duration: Option<u64>,
+        /// Print every received 50B BLE fragment in addition to assembled Opus packets
+        #[arg(long)]
+        verbose_frames: bool,
+    },
 }
 
 struct ProbeOptions {
@@ -166,6 +259,7 @@ struct ProbeOptions {
     subscribe_all: bool,
     enable_features: Option<String>,
     spi_reads: Vec<String>,
+    raw_cmds: Vec<String>,
     diff_only: bool,
 }
 
@@ -176,7 +270,27 @@ struct ParsedProbeOptions {
     subscribe_all: bool,
     feature_mask: Option<FeatureMask>,
     spi_reads: Vec<(u32, u8)>,
+    raw_cmds: Vec<Vec<u8>>,
     diff_only: bool,
+}
+
+struct NfcOptions {
+    id: Option<String>,
+    scan_timeout_secs: u64,
+    parse_dump: Option<PathBuf>,
+    enable_features: Option<String>,
+    send_cmds: Vec<String>,
+    duration_secs: Option<u64>,
+}
+
+struct AudioOptions {
+    id: Option<String>,
+    scan_timeout_secs: u64,
+    enable_features: Option<String>,
+    capture_path: Option<PathBuf>,
+    record_opus_path: Option<PathBuf>,
+    duration_secs: Option<u64>,
+    verbose_frames: bool,
 }
 
 struct MonitorOptions {
@@ -200,12 +314,36 @@ struct MonitorOptions {
     factory_cal: bool,
 }
 
+struct PairOptions {
+    left_id: Option<String>,
+    right_id: Option<String>,
+    scan_timeout_secs: u64,
+    sensors: bool,
+    mouse_slider: bool,
+    factory_cal: bool,
+    leds: Option<String>,
+    blink_leds: bool,
+    double_tap_rumble: bool,
+    charging_grip: bool,
+    show_sticks: bool,
+    imu_interval_ms: u64,
+}
+
 struct MonitorDisplay {
     show_sticks: bool,
     show_mouse: bool,
     show_imu: bool,
     imu_interval: Duration,
     last_imu_print: Option<Instant>,
+}
+
+struct PairDisplay {
+    show_sticks: bool,
+    show_mouse: bool,
+    show_imu: bool,
+    imu_interval: Duration,
+    last_left_imu: Option<Instant>,
+    last_right_imu: Option<Instant>,
 }
 
 #[tokio::main]
@@ -247,6 +385,7 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
             subscribe_all,
             enable_features,
             spi_reads,
+            raw_cmds,
             diff_only,
         } => {
             cmd_probe(ProbeOptions {
@@ -258,6 +397,7 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
                 subscribe_all,
                 enable_features,
                 spi_reads,
+                raw_cmds,
                 diff_only,
             })
             .await
@@ -309,6 +449,74 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
             scan_timeout,
             save_profile,
         } => cmd_info(id, scan_timeout, save_profile).await,
+        Commands::Pair {
+            left_id,
+            right_id,
+            scan_timeout,
+            sensors,
+            mouse_slider,
+            factory_cal,
+            leds,
+            blink_leds,
+            double_tap_rumble,
+            charging_grip,
+            show_sticks,
+            imu_interval_ms,
+        } => {
+            cmd_pair(PairOptions {
+                left_id,
+                right_id,
+                scan_timeout_secs: scan_timeout,
+                sensors,
+                mouse_slider,
+                factory_cal,
+                leds,
+                blink_leds,
+                double_tap_rumble,
+                charging_grip,
+                show_sticks,
+                imu_interval_ms,
+            })
+            .await
+        }
+        Commands::Nfc {
+            id,
+            scan_timeout,
+            parse_dump,
+            enable_features,
+            send_cmds,
+            duration,
+        } => {
+            cmd_nfc(NfcOptions {
+                id,
+                scan_timeout_secs: scan_timeout,
+                parse_dump,
+                enable_features,
+                send_cmds,
+                duration_secs: duration,
+            })
+            .await
+        }
+        Commands::Audio {
+            id,
+            scan_timeout,
+            enable_features,
+            capture,
+            record_opus,
+            duration,
+            verbose_frames,
+        } => {
+            cmd_audio(AudioOptions {
+                id,
+                scan_timeout_secs: scan_timeout,
+                enable_features,
+                capture_path: capture,
+                record_opus_path: record_opus,
+                duration_secs: duration,
+                verbose_frames,
+            })
+            .await
+        }
     }
 }
 
@@ -633,6 +841,218 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
     Ok(())
 }
 
+async fn cmd_pair(opts: PairOptions) -> Result<(), Joy2Error> {
+    let parsed_leds = opts
+        .leds
+        .as_deref()
+        .map(parse_hex_u8)
+        .transpose()
+        .map_err(Joy2Error::Transport)?;
+
+    let show_sensors = opts.sensors || opts.mouse_slider;
+    let manager = Joy2Manager::new().await?;
+    let filter = ScanFilter {
+        include_all_ble: opts.left_id.is_some() || opts.right_id.is_some(),
+        target_kinds: None,
+    };
+
+    println!(
+        "Scanning for Joy-Con 2 (L) & Joy-Con 2 (R) ({}s)...",
+        opts.scan_timeout_secs
+    );
+    let devices = manager
+        .scan_with_filter(filter, Duration::from_secs(opts.scan_timeout_secs))
+        .await?;
+
+    let Some(left_dev) = select_kind_device(
+        &devices,
+        DeviceKind::JoyCon2Left,
+        opts.left_id.as_deref(),
+        "--left-id",
+    )?
+    else {
+        return Ok(());
+    };
+    let Some(right_dev) = select_kind_device(
+        &devices,
+        DeviceKind::JoyCon2Right,
+        opts.right_id.as_deref(),
+        "--right-id",
+    )?
+    else {
+        return Ok(());
+    };
+
+    let mut half_cfg = ControllerConfig::default();
+    if show_sensors {
+        half_cfg = half_cfg.with_all_sensors();
+    }
+    if opts.mouse_slider {
+        half_cfg = half_cfg.with_mouse_config(MouseConfig {
+            axis_lock: MouseAxisLock::AutoDominant,
+            enable_slider: true,
+            ..MouseConfig::default()
+        });
+    }
+
+    let pair_cfg = PairedConfig::default()
+        .with_charging_grip(opts.charging_grip)
+        .with_chord_rule(ChordRule {
+            id: 1,
+            modifiers: Buttons::ZL,
+            trigger: Button::A,
+            mode: ChordMode::DelayedOnRelease,
+        })
+        .with_chord_rule(ChordRule {
+            id: 2,
+            modifiers: Buttons::ZL,
+            trigger: Button::DpadUp,
+            mode: ChordMode::DelayedOnRelease,
+        })
+        .with_chord_rule(ChordRule {
+            id: 3,
+            modifiers: Buttons::ZR,
+            trigger: Button::X,
+            mode: ChordMode::DelayedOnRelease,
+        })
+        .with_chord_rule(ChordRule {
+            id: 4,
+            modifiers: Buttons::L,
+            trigger: Button::R,
+            mode: ChordMode::Immediate,
+        });
+
+    println!(
+        "Connecting pair: L={} | R={}...",
+        left_dev.id, right_dev.id
+    );
+    let (pair, mut events) =
+        PairedJoyCon2::connect(&manager, &left_dev.id, &right_dev.id, half_cfg, pair_cfg).await?;
+
+    let caps = pair.capabilities();
+    println!(
+        "Paired Joy-Con 2 ready | sticks=({},{}) | mouse={} | imu={} | gl_gr={} | nfc={}",
+        caps.has_left_stick,
+        caps.has_right_stick,
+        caps.has_mouse_sensor,
+        caps.has_imu,
+        caps.buttons.contains(Buttons::GL | Buttons::GR),
+        caps.has_nfc,
+    );
+
+    if opts.blink_leds {
+        let mask = PlayerLedMask::from_bits_retain(
+            parsed_leds.unwrap_or(PlayerLedMask::LED_1.bits()),
+        );
+        println!("Blinking player LEDs on both halves (mask={:#04x}, 400ms)...", mask.bits());
+        pair.set_player_led_pattern(PlayerLedPattern::Blink {
+            mask,
+            off_mask: PlayerLedMask::empty(),
+            interval: Duration::from_millis(400),
+        })
+        .await?;
+    } else if let Some(led_mask) = parsed_leds {
+        println!("Setting player LEDs on both halves (mask={led_mask:#04x})...");
+        pair.set_player_leds(led_mask).await?;
+    }
+    if opts.double_tap_rumble {
+        println!("Playing double-tap haptic pattern on both halves...");
+        pair.play_haptic_pattern(HapticPattern::double_tap()).await?;
+    }
+    if opts.factory_cal {
+        let applied = pair.apply_factory_stick_calibrations().await?;
+        if let Some(left) = applied.left {
+            println!(
+                "Applied Left factory calibration: center=({}, {}) X=[{}..={}] Y=[{}..={}]",
+                left.center_x, left.center_y, left.min_x, left.max_x, left.min_y, left.max_y
+            );
+        }
+        if let Some(right) = applied.right {
+            println!(
+                "Applied Right factory calibration: center=({}, {}) X=[{}..={}] Y=[{}..={}]",
+                right.center_x, right.center_y, right.min_x, right.max_x, right.min_y, right.max_y
+            );
+        }
+    }
+
+    println!("Cross-half chords active: [1]=ZL+A [2]=ZL+DpadUp [3]=ZR+X [4]=L+R");
+    println!("Monitoring paired L+R events... (press Ctrl-C to sleep & disconnect)\n");
+
+    let mut display = PairDisplay {
+        show_sticks: opts.show_sticks,
+        show_mouse: show_sensors,
+        show_imu: show_sensors,
+        imu_interval: Duration::from_millis(opts.imu_interval_ms),
+        last_left_imu: None,
+        last_right_imu: None,
+    };
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\nCtrl-C received; putting both halves to sleep cleanly...");
+                break;
+            }
+            res = events.recv() => {
+                match res {
+                    Ok(ev) => {
+                        let is_final = matches!(
+                            ev,
+                            PairedEvent::ConnectionStateChanged {
+                                to: PairConnectionState::Disconnected,
+                                ..
+                            }
+                        );
+                        print_pair_event(&ev, &mut display);
+                        if is_final {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        eprintln!("Warning: pair event stream lagged by {n} event(s)");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    pair.sleep_and_disconnect().await?;
+    println!("Paired session disconnected.");
+    Ok(())
+}
+
+fn select_kind_device<'a>(
+    devices: &'a [DiscoveredDevice],
+    expected_kind: DeviceKind,
+    requested_id: Option<&str>,
+    flag_name: &str,
+) -> Result<Option<&'a DiscoveredDevice>, Joy2Error> {
+    if let Some(id) = requested_id {
+        return select_target_device(devices, Some(id));
+    }
+
+    let matching: Vec<&DiscoveredDevice> = devices
+        .iter()
+        .filter(|d| d.kind == expected_kind)
+        .collect();
+    match matching.len() {
+        0 => {
+            println!("Could not find {expected_kind} during scan (put it in sync pairing mode or pass `{flag_name}`).");
+            print_no_device_hints(false);
+            Ok(None)
+        }
+        1 => Ok(Some(matching[0])),
+        _ => {
+            println!("Multiple {expected_kind} candidates found; specify `{flag_name} <ID>`:");
+            for dev in matching {
+                println!("  - {} ({})", dev.id, dev.kind);
+            }
+            Ok(None)
+        }
+    }
+}
+
 fn print_monitor_event(ev: &ControllerEvent, display: &mut MonitorDisplay) {
     match ev {
         ControllerEvent::ConnectionStateChanged { from, to } => {
@@ -644,93 +1064,544 @@ fn print_monitor_event(ev: &ControllerEvent, display: &mut MonitorDisplay) {
                 p.battery_level, p.charging, p.external_power, p.raw
             );
         }
-        ControllerEvent::Input(input_ev) => match input_ev {
-            InputEvent::ButtonGesture(g) => {
-                println!(
-                    "[BTN]   {:?} -> {:?} (modifiers={:?})",
-                    g.button, g.gesture, g.active_modifiers
-                );
-            }
-            InputEvent::ChordTriggered(c) => {
-                println!(
-                    "[CHORD] rule#{} {:?} + {:?}",
-                    c.rule_id, c.modifiers, c.trigger
-                );
-            }
-            InputEvent::StickDirection8Changed {
-                side,
-                previous,
-                current,
-            } => {
-                println!("[DIR8]  {side:?}: {previous:?} -> {current:?}");
-            }
-            InputEvent::StickDial { event, .. } => {
-                if event.notch_steps != 0 || display.show_sticks {
-                    println!(
-                        "[DIAL]  {:?}: notches={:+} delta={:+.3}rad",
-                        event.stick, event.notch_steps, event.delta_rad
-                    );
-                }
-            }
-            InputEvent::StickMoved { side, state } if display.show_sticks => {
-                println!(
-                    "[STICK] {side:?}: norm=({:+.2},{:+.2}) mag={:.2} raw=({},{})",
-                    state.normalized.x,
-                    state.normalized.y,
-                    state.polar.magnitude,
-                    state.raw.x,
-                    state.raw.y
-                );
-            }
-            InputEvent::MouseSurfaceChanged { on_surface, .. } if display.show_mouse => {
-                println!("[SURF]  on_surface={on_surface}");
-            }
-            InputEvent::MouseMoved(m) if display.show_mouse => {
-                println!(
-                    "[MOUSE] dx={:+.1} dy={:+.1} raw=({:+},{:+}) surf={:#04x}",
-                    m.dx, m.dy, m.raw_dx, m.raw_dy, m.surface_quality
-                );
-            }
-            InputEvent::MouseSlider(s) if display.show_mouse => {
-                println!(
-                    "[SLIDER] {:?}: delta={:+.1} steps={:+}",
-                    s.axis, s.delta, s.steps
-                );
-            }
-            InputEvent::ImuUpdated(imu)
-                if display.show_imu
-                    && display
-                        .last_imu_print
-                        .is_none_or(|t| t.elapsed() >= display.imu_interval) =>
-            {
-                display.last_imu_print = Some(Instant::now());
-                println!(
-                    "[IMU]   dt={}ms rpy=({:+6.1},{:+6.1},{:+6.1})deg acc=({:+.2},{:+.2},{:+.2})g gyro=({:+6.1},{:+6.1},{:+6.1})dps tilt={:?}",
-                    imu.delta_ms,
-                    imu.euler.roll_deg,
-                    imu.euler.pitch_deg,
-                    imu.euler.yaw_deg,
-                    imu.accel_g.x,
-                    imu.accel_g.y,
-                    imu.accel_g.z,
-                    imu.gyro_dps.x,
-                    imu.gyro_dps.y,
-                    imu.gyro_dps.z,
-                    imu.tilt,
-                );
-            }
-            InputEvent::ImuGesture(g) if display.show_imu => {
-                println!("[IMU-G] {:?}", g.kind);
-            }
-            InputEvent::FailsafeReset {
-                released_buttons, ..
-            } => {
-                println!("[FAILSAFE] released_buttons={released_buttons:?}");
-            }
-            _ => {}
-        },
+        ControllerEvent::Input(input_ev) => print_input_event(
+            input_ev,
+            "",
+            display.show_sticks,
+            display.show_mouse,
+            display.show_imu,
+            display.imu_interval,
+            &mut display.last_imu_print,
+        ),
         _ => {}
     }
+}
+
+fn print_pair_event(ev: &PairedEvent, display: &mut PairDisplay) {
+    match ev {
+        PairedEvent::ConnectionStateChanged { from, to } => {
+            println!("[PAIR-STATE] {from:?} -> {to:?}");
+        }
+        PairedEvent::HalfConnectionStateChanged { side, from, to } => {
+            println!("[HALF-STATE] {side:?}: {from:?} -> {to:?}");
+        }
+        PairedEvent::HalfPowerUpdated { side, power } => {
+            println!(
+                "[HALF-POWER] {side:?}: level={}/9 charging={} external_power={} (raw={:#04x})",
+                power.battery_level, power.charging, power.external_power, power.raw
+            );
+        }
+        PairedEvent::HalfFailsafeReset {
+            side,
+            released_buttons,
+            ..
+        } => {
+            println!("[HALF-FAILSAFE] {side:?}: released={released_buttons:?}");
+        }
+        PairedEvent::Input(input_ev) => {
+            let mut dummy = None;
+            print_input_event(
+                input_ev,
+                "",
+                display.show_sticks,
+                false,
+                false,
+                display.imu_interval,
+                &mut dummy,
+            );
+        }
+        PairedEvent::SideSensor { side, event } => {
+            let (prefix, last_imu) = match side {
+                PairSide::Left => ("L-", &mut display.last_left_imu),
+                PairSide::Right => ("R-", &mut display.last_right_imu),
+            };
+            print_input_event(
+                event,
+                prefix,
+                display.show_sticks,
+                display.show_mouse,
+                display.show_imu,
+                display.imu_interval,
+                last_imu,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn print_input_event(
+    input_ev: &InputEvent,
+    prefix: &str,
+    show_sticks: bool,
+    show_mouse: bool,
+    show_imu: bool,
+    imu_interval: Duration,
+    last_imu_print: &mut Option<Instant>,
+) {
+    match input_ev {
+        InputEvent::ButtonGesture(g) => {
+            println!(
+                "[{prefix}BTN]   {:?} -> {:?} (modifiers={:?})",
+                g.button, g.gesture, g.active_modifiers
+            );
+        }
+        InputEvent::ChordTriggered(c) => {
+            println!(
+                "[{prefix}CHORD] rule#{} {:?} + {:?}",
+                c.rule_id, c.modifiers, c.trigger
+            );
+        }
+        InputEvent::StickDirection8Changed {
+            side,
+            previous,
+            current,
+        } => {
+            println!("[{prefix}DIR8]  {side:?}: {previous:?} -> {current:?}");
+        }
+        InputEvent::StickDial { event, .. } => {
+            if event.notch_steps != 0 || show_sticks {
+                println!(
+                    "[{prefix}DIAL]  {:?}: notches={:+} delta={:+.3}rad",
+                    event.stick, event.notch_steps, event.delta_rad
+                );
+            }
+        }
+        InputEvent::StickMoved { side, state } if show_sticks => {
+            println!(
+                "[{prefix}STICK] {side:?}: norm=({:+.2},{:+.2}) mag={:.2} raw=({},{})",
+                state.normalized.x,
+                state.normalized.y,
+                state.polar.magnitude,
+                state.raw.x,
+                state.raw.y
+            );
+        }
+        InputEvent::MouseSurfaceChanged { on_surface, .. } if show_mouse => {
+            println!("[{prefix}SURF]  on_surface={on_surface}");
+        }
+        InputEvent::MouseMoved(m) if show_mouse => {
+            println!(
+                "[{prefix}MOUSE] dx={:+.1} dy={:+.1} raw=({:+},{:+}) surf={:#04x}",
+                m.dx, m.dy, m.raw_dx, m.raw_dy, m.surface_quality
+            );
+        }
+        InputEvent::MouseSlider(s) if show_mouse => {
+            println!(
+                "[{prefix}SLIDER] {:?}: delta={:+.1} steps={:+}",
+                s.axis, s.delta, s.steps
+            );
+        }
+        InputEvent::ImuUpdated(imu)
+            if show_imu && last_imu_print.is_none_or(|t| t.elapsed() >= imu_interval) =>
+        {
+            *last_imu_print = Some(Instant::now());
+            println!(
+                "[{prefix}IMU]   dt={}ms rpy=({:+6.1},{:+6.1},{:+6.1})deg acc=({:+.2},{:+.2},{:+.2})g gyro=({:+6.1},{:+6.1},{:+6.1})dps tilt={:?}",
+                imu.delta_ms,
+                imu.euler.roll_deg,
+                imu.euler.pitch_deg,
+                imu.euler.yaw_deg,
+                imu.accel_g.x,
+                imu.accel_g.y,
+                imu.accel_g.z,
+                imu.gyro_dps.x,
+                imu.gyro_dps.y,
+                imu.gyro_dps.z,
+                imu.tilt,
+            );
+        }
+        InputEvent::ImuGesture(g) if show_imu => {
+            println!("[{prefix}IMU-G] {:?}", g.kind);
+        }
+        InputEvent::FailsafeReset {
+            released_buttons, ..
+        } => {
+            println!("[{prefix}FAILSAFE] released_buttons={released_buttons:?}");
+        }
+        _ => {}
+    }
+}
+
+async fn connect_single_controller(
+    id: Option<&str>,
+    scan_timeout_secs: u64,
+    config: ControllerConfig,
+) -> Result<Option<Controller>, Joy2Error> {
+    let manager = Joy2Manager::new().await?;
+    let filter = ScanFilter {
+        include_all_ble: id.is_some(),
+        target_kinds: None,
+    };
+
+    println!("Scanning for Switch 2 controller ({scan_timeout_secs}s)...");
+    let devices = manager
+        .scan_with_filter(filter, Duration::from_secs(scan_timeout_secs))
+        .await?;
+
+    let Some(target) = select_target_device(&devices, id)? else {
+        return Ok(None);
+    };
+
+    println!("Connecting to {} [{}]...", target.id, target.kind);
+    let controller = manager.connect(&target.id, config).await?;
+    Ok(Some(controller))
+}
+
+async fn cmd_nfc(opts: NfcOptions) -> Result<(), Joy2Error> {
+    let enable_mask = opts
+        .enable_features
+        .as_deref()
+        .map(parse_hex_u8)
+        .transpose()
+        .map_err(Joy2Error::Transport)?
+        .map(FeatureMask::from_bits_retain);
+    let send_specs = opts
+        .send_cmds
+        .iter()
+        .map(|s| parse_nfc_cmd_spec(s))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Joy2Error::Transport)?;
+
+    if let Some(dump_path) = opts.parse_dump.as_deref() {
+        let raw = fs::read(dump_path).map_err(|e| {
+            Joy2Error::Transport(format!("failed to read {}: {e}", dump_path.display()))
+        })?;
+        let img = Ntag215Image::from_bytes(&raw).map_err(|e| Joy2Error::Transport(e.to_string()))?;
+        let uid = NfcUid::from_slice(&img.uid()).map_err(|e| Joy2Error::Transport(e.to_string()))?;
+        println!("\n=== NTAG215 Dump ({}) ===", dump_path.display());
+        println!("UID            : {uid} (BCC valid: {})", img.verify_uid_bcc());
+        if let Some(pwd) = uid.amiibo_write_password() {
+            println!("Write Password : {}", hex::encode(pwd));
+        }
+        println!("CC (Page 3)    : {}", hex::encode(img.capability_container()));
+        if let Some(amiibo) = img.amiibo_model_id() {
+            println!(
+                "Amiibo Model   : {} (char={:#06x} var={:#04x} type={:#04x} model={:#06x} series={:#04x})",
+                amiibo.hex_id(),
+                amiibo.character_id(),
+                amiibo.variant(),
+                amiibo.figure_type(),
+                amiibo.model_number(),
+                amiibo.series(),
+            );
+        } else {
+            println!("Amiibo Model   : none/blank");
+        }
+        match img.read_ndef_payload() {
+            Ok(Some(ndef_bytes)) => {
+                println!("NDEF TLV Bytes : {} bytes", ndef_bytes.len());
+                match parse_ndef_message(&ndef_bytes) {
+                    Ok(records) => {
+                        println!("NDEF Records   : {}", records.len());
+                        for (idx, rec) in records.iter().enumerate() {
+                            print_ndef_record(idx, rec);
+                        }
+                    }
+                    Err(err) => println!("NDEF Parse Err : {err}"),
+                }
+            }
+            Ok(None) => println!("NDEF TLV Bytes : none"),
+            Err(err) => println!("NDEF TLV Err   : {err}"),
+        }
+        return Ok(());
+    }
+
+    let Some(controller) =
+        connect_single_controller(opts.id.as_deref(), opts.scan_timeout_secs, ControllerConfig::default())
+            .await?
+    else {
+        return Ok(());
+    };
+
+    println!(
+        "Connected: {} | capabilities: nfc={}",
+        controller.kind(),
+        controller.capabilities().has_nfc
+    );
+
+    let nfc = match controller.nfc() {
+        Ok(session) => session,
+        Err(err) => {
+            let _ = controller.sleep_and_disconnect().await;
+            return Err(err);
+        }
+    };
+
+    let mut events = nfc.subscribe_events();
+    if let Some(mask) = enable_mask {
+        println!("Activating feature mask {:#04x}...", mask.bits());
+        if let Err(err) = controller.set_feature_mask(mask).await {
+            let _ = controller.sleep_and_disconnect().await;
+            return Err(err);
+        }
+    }
+
+    println!("Initial NFC processor state: {:?}", nfc.processor_state());
+    for (cmd, subcmd, payload) in send_specs {
+        println!(
+            "Sending 0x91 vendor cmd={cmd:#04x} subcmd={subcmd:#04x} payload={}...",
+            if payload.is_empty() {
+                "<empty>".to_owned()
+            } else {
+                hex::encode(&payload)
+            }
+        );
+        match nfc.send_raw_command(cmd, subcmd, &payload).await {
+            Ok(resp) => println!("[NFC-RESP] {}", format_vendor_response(&resp)),
+            Err(err) => eprintln!("[NFC-ERR]  {err}"),
+        }
+    }
+
+    println!("Monitoring NFC events... (press Ctrl-C to stop)\n");
+    let deadline = opts
+        .duration_secs
+        .map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+
+    loop {
+        tokio::select! {
+            _ = &mut ctrl_c => {
+                println!("\nCtrl-C received, shutting down...");
+                break;
+            }
+            _ = async {
+                if let Some(dl) = deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                println!("\nDuration elapsed, disconnecting...");
+                break;
+            }
+            ev = events.recv() => {
+                match ev {
+                    Ok(NfcEvent::ProcessorStateChanged { previous, current }) => {
+                        println!("[NFC-STATE] {previous:?} -> {current:?}");
+                    }
+                    Ok(NfcEvent::TagDetected { uid, amiibo_id }) => {
+                        let model = amiibo_id.map_or_else(|| "none".to_owned(), |id| id.hex_id());
+                        println!("[NFC-TAG]   uid={uid} amiibo={model}");
+                    }
+                    Ok(NfcEvent::TagRemoved) => {
+                        println!("[NFC-TAG]   removed");
+                    }
+                    // RawCommandResponse is already printed upon `send_raw_command`.
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        eprintln!("[NFC-WARN]  dropped {skipped} event(s)");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    controller.sleep_and_disconnect().await?;
+    Ok(())
+}
+
+fn print_ndef_record(index: usize, rec: &NdefRecord) {
+    if let Some((lang, text)) = rec.as_text() {
+        println!("  [{index}] Text ({lang}): {text:?}");
+    } else if let Some(uri) = rec.as_uri() {
+        println!("  [{index}] URI: {uri}");
+    } else {
+        println!(
+            "  [{index}] {:?} type={} payload={}",
+            rec.tnf,
+            String::from_utf8_lossy(&rec.record_type),
+            hex::encode(&rec.payload)
+        );
+    }
+}
+
+async fn cmd_audio(opts: AudioOptions) -> Result<(), Joy2Error> {
+    let enable_mask = opts
+        .enable_features
+        .as_deref()
+        .map(parse_hex_u8)
+        .transpose()
+        .map_err(Joy2Error::Transport)?
+        .map(FeatureMask::from_bits_retain);
+
+    let Some(controller) =
+        connect_single_controller(opts.id.as_deref(), opts.scan_timeout_secs, ControllerConfig::default())
+            .await?
+    else {
+        return Ok(());
+    };
+
+    let kind = controller.kind();
+    println!("Connected: {kind} (experimental ProCon 2 headset audio probe)");
+
+    let audio = match controller.audio() {
+        Ok(session) => session,
+        Err(err) => {
+            let _ = controller.sleep_and_disconnect().await;
+            return Err(err);
+        }
+    };
+
+    let mut events = audio.subscribe_events();
+    if let Err(err) = audio.enable_headset_stream().await {
+        let _ = controller.sleep_and_disconnect().await;
+        return Err(err);
+    }
+    if let Some(mask) = enable_mask {
+        println!("Activating feature mask {:#04x}...", mask.bits());
+        if let Err(err) = controller.set_feature_mask(mask).await {
+            let _ = controller.sleep_and_disconnect().await;
+            return Err(err);
+        }
+    }
+
+    if let Some(path) = opts.capture_path.as_deref()
+        && path.exists()
+    {
+        println!("Note: overwriting existing file {}", path.display());
+    }
+    if let Some(path) = opts.record_opus_path.as_deref()
+        && path.exists()
+    {
+        println!("Note: overwriting existing file {}", path.display());
+    }
+    let mut writer = match open_capture_writer(opts.capture_path.as_deref()) {
+        Ok(w) => w,
+        Err(err) => {
+            let _ = controller.sleep_and_disconnect().await;
+            return Err(err);
+        }
+    };
+
+    let cfg = audio.config();
+    println!(
+        "Initial jack={:?} | config: {}Hz ch={} mic={} | subscribed to {INPUT_PROCON2_HEADSET}",
+        audio.jack_state(),
+        cfg.sample_rate_hz,
+        cfg.channels,
+        cfg.mic_enabled
+    );
+    println!("Monitoring ProCon 2 headset audio events... (press Ctrl-C to stop)\n");
+
+    let start = Instant::now();
+    let deadline = opts
+        .duration_secs
+        .map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+    let mut frame_count: u64 = 0;
+    let mut opus_count: u64 = 0;
+    let mut recorded_opus_packets: Vec<Vec<u8>> = Vec::new();
+
+    loop {
+        tokio::select! {
+            _ = &mut ctrl_c => {
+                println!("\nCtrl-C received, shutting down...");
+                break;
+            }
+            _ = async {
+                if let Some(dl) = deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                println!("\nDuration elapsed, disconnecting...");
+                break;
+            }
+            ev = events.recv() => {
+                match ev {
+                    Ok(AudioEvent::JackStateChanged { previous, current }) => {
+                        println!("[AUDIO-JACK] {previous:?} -> {current:?}");
+                    }
+                    Ok(AudioEvent::MicFrameReceived(frame)) => {
+                        frame_count += 1;
+                        let non_zero = frame.payload.iter().filter(|&&b| b != 0).count();
+                        write_capture_record(
+                            writer.as_mut(),
+                            start,
+                            kind,
+                            CaptureDirection::Rx,
+                            INPUT_PROCON2_HEADSET,
+                            &frame.payload,
+                            &format!(
+                                "audio_payload cnt={} jack={:?} raw={:#04x} start={} nfc={:#04x} len={}",
+                                frame.packet_counter,
+                                frame.jack_state,
+                                frame.raw_jack_byte,
+                                frame.is_frame_start,
+                                frame.nfc_state,
+                                frame.payload.len()
+                            ),
+                        )?;
+                        if opts.verbose_frames {
+                            println!(
+                                "[AUDIO-FRAG] #{frame_count} cnt={} jack={:?} raw={:#04x} start={} len={} non_zero={} hex={}",
+                                frame.packet_counter,
+                                frame.jack_state,
+                                frame.raw_jack_byte,
+                                frame.is_frame_start,
+                                frame.payload.len(),
+                                non_zero,
+                                hex::encode(&frame.payload),
+                            );
+                        }
+                    }
+                    Ok(AudioEvent::OpusPacketReceived(pkt)) => {
+                        opus_count += 1;
+                        if opts.record_opus_path.is_some()
+                            && pkt.jack_state == HeadsetJackState::HeadsetWithMic
+                        {
+                            recorded_opus_packets.push(pkt.data.clone());
+                        }
+                        if opts.verbose_frames || !pkt.is_silence || opus_count % 25 == 1 {
+                            println!(
+                                "[AUDIO-OPUS] #{opus_count} jack={:?} silence={} len={} hex={}",
+                                pkt.jack_state,
+                                pkt.is_silence,
+                                pkt.data.len(),
+                                hex::encode(&pkt.data),
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        eprintln!("[AUDIO-WARN] dropped {skipped} frame(s)");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    if let Some(mut w) = writer {
+        w.flush()
+            .map_err(|e| Joy2Error::Transport(format!("failed to flush capture file: {e}")))?;
+    }
+    if let Some(opus_path) = opts.record_opus_path.as_deref() {
+        if let Some(parent) = opus_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                Joy2Error::Transport(format!("failed to create {}: {e}", parent.display()))
+            })?;
+        }
+        let packet_refs: Vec<&[u8]> = recorded_opus_packets.iter().map(Vec::as_slice).collect();
+        let ogg = encode_ogg_opus_mono_48khz(&packet_refs);
+        fs::write(opus_path, &ogg).map_err(|e| {
+            Joy2Error::Transport(format!("failed to write {}: {e}", opus_path.display()))
+        })?;
+        let secs = recorded_opus_packets.len() as f64 * 0.02;
+        println!(
+            "Saved {} Opus mic packet(s) ({secs:.2}s @ 48kHz mono, {} bytes) to {}",
+            recorded_opus_packets.len(),
+            ogg.len(),
+            opus_path.display()
+        );
+    }
+    println!("Captured {frame_count} raw fragment(s), {opus_count} assembled Opus packet(s).");
+    controller.sleep_and_disconnect().await?;
+    Ok(())
 }
 
 async fn cmd_probe(opts: ProbeOptions) -> Result<(), Joy2Error> {
@@ -745,6 +1616,12 @@ async fn cmd_probe(opts: ProbeOptions) -> Result<(), Joy2Error> {
         .spi_reads
         .iter()
         .map(|s| parse_spi_read_spec(s))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Joy2Error::Transport)?;
+    let raw_cmds = opts
+        .raw_cmds
+        .iter()
+        .map(|s| parse_hex_bytes(s))
         .collect::<Result<Vec<_>, _>>()
         .map_err(Joy2Error::Transport)?;
 
@@ -783,6 +1660,7 @@ async fn cmd_probe(opts: ProbeOptions) -> Result<(), Joy2Error> {
         subscribe_all: opts.subscribe_all,
         feature_mask,
         spi_reads,
+        raw_cmds,
         diff_only: opts.diff_only,
     };
     let probe_result = run_probe_session(conn.as_mut(), target, parsed_opts).await;
@@ -838,6 +1716,17 @@ async fn run_probe_session(
             &profile,
             resolved_kind,
             &opts.spi_reads,
+            start,
+            writer.as_mut(),
+        )
+        .await?;
+    }
+    if !opts.raw_cmds.is_empty() {
+        send_raw_cmds(
+            conn,
+            &profile,
+            resolved_kind,
+            &opts.raw_cmds,
             start,
             writer.as_mut(),
         )
@@ -962,6 +1851,41 @@ async fn send_spi_reads(
     Ok(())
 }
 
+async fn send_raw_cmds(
+    conn: &mut dyn BleConnection,
+    profile: &GattProfile,
+    kind: DeviceKind,
+    raw_cmds: &[Vec<u8>],
+    start: Instant,
+    mut writer: Option<&mut BufWriter<File>>,
+) -> Result<(), Joy2Error> {
+    if profile.find_characteristic(COMMAND_WRITE).is_none() {
+        return Err(Joy2Error::HandshakeFailed(format!(
+            "command write characteristic {COMMAND_WRITE} not present on peripheral"
+        )));
+    }
+
+    for payload in raw_cmds {
+        println!(
+            "Writing RawCommand (len={}): {}",
+            payload.len(),
+            hex::encode(payload)
+        );
+        conn.write(COMMAND_WRITE, payload, WriteMode::WithoutResponse)
+            .await?;
+        write_tx_record(
+            writer.as_deref_mut(),
+            start,
+            kind,
+            COMMAND_WRITE,
+            payload,
+            "raw command",
+        )?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    Ok(())
+}
+
 async fn send_feature_enable(
     conn: &mut dyn BleConnection,
     profile: &GattProfile,
@@ -1022,13 +1946,33 @@ fn write_tx_record(
     payload: &[u8],
     note: &str,
 ) -> Result<(), Joy2Error> {
+    write_capture_record(
+        writer,
+        start,
+        kind,
+        CaptureDirection::Tx,
+        characteristic,
+        payload,
+        note,
+    )
+}
+
+fn write_capture_record(
+    writer: Option<&mut BufWriter<File>>,
+    start: Instant,
+    kind: DeviceKind,
+    direction: CaptureDirection,
+    characteristic: Uuid,
+    payload: &[u8],
+    note: &str,
+) -> Result<(), Joy2Error> {
     let Some(w) = writer else {
         return Ok(());
     };
     let rec = CaptureRecord::new(
         start.elapsed().as_micros() as u64,
         kind,
-        CaptureDirection::Tx,
+        direction,
         characteristic,
         payload,
         Some(note.to_owned()),
@@ -1198,12 +2142,16 @@ fn print_gatt_profile(profile: &GattProfile, kind: DeviceKind) {
         let primary_tag = if svc.primary { "primary" } else { "secondary" };
         let known_svc = if svc.uuid == PRIMARY_SERVICE {
             " [Nintendo Primary Service]"
+        } else if svc.uuid == HEADSET_AUDIO_SERVICE {
+            " [Experimental Headset Audio Service]"
         } else {
             ""
         };
         println!("Service {} ({primary_tag}){known_svc}", svc.uuid);
         for ch in &svc.characteristics {
-            let tag = if is_known_input_uuid(ch.uuid) {
+            let tag = if ch.uuid == INPUT_PROCON2_HEADSET {
+                " [Known Input / ProCon2 Headset]"
+            } else if is_known_input_uuid(ch.uuid) {
                 " [Known Input]"
             } else if ch.uuid == COMMAND_WRITE {
                 " [Command Write]"
@@ -1213,6 +2161,11 @@ fn print_gatt_profile(profile: &GattProfile, kind: DeviceKind) {
                 " [Large Command Write]"
             } else if ch.uuid == RUMBLE_JOYCON2_L {
                 " [Rumble Output]"
+            } else if ch.uuid == HEADSET_AUDIO_CHAR_1
+                || ch.uuid == HEADSET_AUDIO_CHAR_2
+                || ch.uuid == HEADSET_AUDIO_CHAR_3
+            {
+                " [Experimental Headset Char]"
             } else if expected_output == Some(ch.uuid) {
                 " [Known Output]"
             } else {
@@ -1271,15 +2224,47 @@ fn print_packet_line(
         .unwrap_or(&uuid_str);
 
     if !is_known_input_uuid(char_uuid) {
-        println!(
-            "[+{elapsed_ms:>7}ms] ..{short_uuid} len={:>2} [RESP] hex={}",
-            payload.len(),
-            hex::encode(payload)
-        );
+        if char_uuid == COMMAND_RESPONSE
+            && let Ok(frame) = VendorResponseFrame::parse(payload)
+        {
+            println!(
+                "[+{elapsed_ms:>7}ms] ..{short_uuid} len={:>2} [RESP {}] hex={}",
+                payload.len(),
+                format_vendor_response(&frame),
+                hex::encode(payload)
+            );
+        } else {
+            println!(
+                "[+{elapsed_ms:>7}ms] ..{short_uuid} len={:>2} [RESP] hex={}",
+                payload.len(),
+                hex::encode(payload)
+            );
+        }
         return;
     }
 
-    let parsed_summary = if let Ok(dec) = decode_input_report(char_uuid, kind, payload) {
+    let parsed_summary = if char_uuid == INPUT_PROCON2_HEADSET {
+        if let Ok((dec, frame)) = decode_procon2_headset_report(payload) {
+            let btns: Vec<String> = dec.buttons.iter_buttons().map(|b| format!("{b:?}")).collect();
+            let l_str = dec
+                .left_stick
+                .map_or_else(String::new, |s| format!(" L=({},{})", s.x, s.y));
+            let r_str = dec
+                .right_stick
+                .map_or_else(String::new, |s| format!(" R=({},{})", s.x, s.y));
+            format!(
+                "cnt={} bat={}/9 btn=[{}]{l_str}{r_str} headset(jack={:?} nfc={:#04x} len={})",
+                dec.packet_counter,
+                dec.power.battery_level,
+                btns.join(","),
+                frame.jack_state,
+                frame.nfc_state,
+                frame.payload.len(),
+            )
+        } else {
+            format!("headset_raw len={}", payload.len())
+        }
+    } else if let Ok(dec) = decode_input_report(char_uuid, kind, payload) {
         let btns: Vec<String> = dec.buttons.iter_buttons().map(|b| format!("{b:?}")).collect();
         let l_str = dec
             .left_stick
@@ -1287,6 +2272,9 @@ fn print_packet_line(
         let r_str = dec
             .right_stick
             .map_or_else(String::new, |s| format!(" R=({},{})", s.x, s.y));
+        let nfc_str = dec
+            .nfc_status
+            .map_or_else(String::new, |n| format!(" nfc={n:#04x}"));
         let mouse_str = dec.mouse.map_or_else(String::new, |m| {
             format!(
                 " mouse=({:+},{:+},surf={:#04x})",
@@ -1302,7 +2290,7 @@ fn print_packet_line(
             )
         });
         format!(
-            "cnt={} bat={}/9 btn=[{}]{l_str}{r_str}{mouse_str}{imu_str}",
+            "cnt={} bat={}/9 btn=[{}]{l_str}{r_str}{nfc_str}{mouse_str}{imu_str}",
             dec.packet_counter,
             dec.power.battery_level,
             btns.join(",")
@@ -1351,6 +2339,50 @@ fn print_packet_line(
             hex::encode(payload)
         );
     }
+}
+
+fn format_vendor_response(frame: &VendorResponseFrame) -> String {
+    format!(
+        "cmd={:#04x} dir={:#04x} if={:#04x} sub={:#04x} st={:02x?} payload={}",
+        frame.cmd,
+        frame.direction,
+        frame.interface,
+        frame.subcmd,
+        frame.status,
+        if frame.payload.is_empty() {
+            "<empty>".to_owned()
+        } else {
+            hex::encode(&frame.payload)
+        }
+    )
+}
+
+fn parse_hex_bytes(raw: &str) -> Result<Vec<u8>, String> {
+    let clean: String = strip_hex_prefix(raw)
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '_')
+        .collect();
+    if clean.is_empty() {
+        return Err(format!("empty hex payload `{raw}`"));
+    }
+    hex::decode(&clean).map_err(|e| format!("invalid hex payload `{raw}`: {e}"))
+}
+
+fn parse_nfc_cmd_spec(raw: &str) -> Result<(u8, u8, Vec<u8>), String> {
+    let mut parts = raw.splitn(3, ':');
+    let cmd_str = parts.next().ok_or_else(|| {
+        format!("invalid --send `{raw}` (expected CMD:SUBCMD[:HEX_PAYLOAD])")
+    })?;
+    let subcmd_str = parts.next().ok_or_else(|| {
+        format!("invalid --send `{raw}` (expected CMD:SUBCMD[:HEX_PAYLOAD])")
+    })?;
+    let cmd = parse_hex_u8(cmd_str)?;
+    let subcmd = parse_hex_u8(subcmd_str)?;
+    let payload = match parts.next() {
+        Some(p) if !p.trim().is_empty() => parse_hex_bytes(p)?,
+        _ => Vec::new(),
+    };
+    Ok((cmd, subcmd, payload))
 }
 
 fn strip_hex_prefix(raw: &str) -> &str {
@@ -1406,5 +2438,13 @@ mod tests {
         assert_eq!(parse_spi_read_spec("0x13000:0x40").unwrap(), (0x13000, 0x40));
         assert_eq!(parse_spi_read_spec("130A8:18").unwrap(), (0x130A8, 0x18));
         assert!(parse_spi_read_spec("13000").is_err());
+        assert_eq!(parse_hex_bytes("0x0c 91_01").unwrap(), vec![0x0c, 0x91, 0x01]);
+        assert!(parse_hex_bytes("   ").is_err());
+        assert_eq!(
+            parse_nfc_cmd_spec("0x04:0x01:de ad").unwrap(),
+            (0x04, 0x01, vec![0xde, 0xad])
+        );
+        assert_eq!(parse_nfc_cmd_spec("02:91").unwrap(), (0x02, 0x91, Vec::new()));
+        assert!(parse_nfc_cmd_spec("0x04").is_err());
     }
 }

@@ -1,5 +1,6 @@
 //! Command builders sent to the controller GATT write characteristics.
 
+use crate::report::ProtocolError;
 use bitflags::bitflags;
 
 bitflags! {
@@ -64,6 +65,49 @@ impl HapticPreset {
             Self::Raw(id) => id,
         }
     }
+}
+
+/// Generic parsed notification response received on [`COMMAND_RESPONSE`](crate::uuid::COMMAND_RESPONSE).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VendorResponseFrame {
+    pub cmd: u8,
+    pub direction: u8,
+    pub interface: u8,
+    pub subcmd: u8,
+    pub status: [u8; 4],
+    pub payload: Vec<u8>,
+}
+
+impl VendorResponseFrame {
+    /// Parses a generic `0x91`-family command response packet (minimum 8-byte header).
+    pub fn parse(packet: &[u8]) -> Result<Self, ProtocolError> {
+        if packet.len() < 8 {
+            return Err(ProtocolError::PayloadTooShort {
+                expected: 8,
+                actual: packet.len(),
+            });
+        }
+        Ok(Self {
+            cmd: packet[0],
+            direction: packet[1],
+            interface: packet[2],
+            subcmd: packet[3],
+            status: [packet[4], packet[5], packet[6], packet[7]],
+            payload: packet[8..].to_vec(),
+        })
+    }
+}
+
+/// Builds a generic Switch 2 BLE `0x91` vendor command packet (`cmd`, `0x91`, `0x01`, `subcmd`, len LE, `payload`).
+#[must_use]
+pub fn build_vendor_91_command(cmd: u8, subcmd: u8, payload: &[u8]) -> Vec<u8> {
+    let payload_len = u16::try_from(payload.len()).unwrap_or(u16::MAX);
+    let len_le = payload_len.to_le_bytes();
+    let mut out = Vec::with_capacity(8 + payload_len as usize);
+    out.extend_from_slice(&[cmd, 0x91, 0x01, subcmd, 0x00, len_le[0], len_le[1], 0x00]);
+    out.extend_from_slice(&payload[..payload_len as usize]);
+    out
 }
 
 /// Builds step 1 of the sensor activation sequence (`Set Feature Mask`).
@@ -189,5 +233,25 @@ mod tests {
 
         assert_eq!(HapticPreset::Connect.sample_id(), 0x03);
         assert_eq!(HapticPreset::Raw(0x07).sample_id(), 0x07);
+    }
+
+    #[test]
+    fn vendor_91_command_and_response_frame_roundtrip() {
+        let built = build_vendor_91_command(0x0A, 0x02, &[0x03, 0x00, 0x00, 0x00]);
+        assert_eq!(built, build_play_haptic_preset(0x03));
+
+        let custom = build_vendor_91_command(0x10, 0x01, &[0xAA, 0xBB]);
+        assert_eq!(custom, vec![0x10, 0x91, 0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0xAA, 0xBB]);
+
+        let raw_resp = [0x02, 0x01, 0x01, 0x04, 0x10, 0x78, 0x00, 0x00, 0xDE, 0xAD];
+        let parsed = VendorResponseFrame::parse(&raw_resp).unwrap();
+        assert_eq!(parsed.cmd, 0x02);
+        assert_eq!(parsed.direction, 0x01);
+        assert_eq!(parsed.interface, 0x01);
+        assert_eq!(parsed.subcmd, 0x04);
+        assert_eq!(parsed.status, [0x10, 0x78, 0x00, 0x00]);
+        assert_eq!(parsed.payload, vec![0xDE, 0xAD]);
+
+        assert!(VendorResponseFrame::parse(&[0x02; 7]).is_err());
     }
 }

@@ -35,7 +35,9 @@ pub struct ReplayTransport {
     records: Vec<CaptureRecord>,
     writes: Arc<Mutex<Vec<RecordedWrite>>>,
     spi_pages: Arc<BTreeMap<u32, Vec<u8>>>,
+    live_txs: Arc<Mutex<Vec<mpsc::UnboundedSender<NotificationPacket>>>>,
     keep_open: bool,
+    expose_command_response: bool,
 }
 
 impl ReplayTransport {
@@ -63,7 +65,9 @@ impl ReplayTransport {
             records,
             writes: Arc::new(Mutex::new(Vec::new())),
             spi_pages: Arc::new(BTreeMap::new()),
+            live_txs: Arc::new(Mutex::new(Vec::new())),
             keep_open: false,
+            expose_command_response: false,
         }
     }
 
@@ -90,6 +94,14 @@ impl ReplayTransport {
         self
     }
 
+    /// Exposes [`COMMAND_RESPONSE`] in the simulated GATT profile and keeps notifications open for
+    /// vendor command replies even when no SPI pages are pre-populated.
+    #[must_use]
+    pub fn with_command_response(mut self, enabled: bool) -> Self {
+        self.expose_command_response = enabled;
+        self
+    }
+
     /// Parses a newline-delimited `.jsonl` capture string into a [`ReplayTransport`].
     pub fn from_jsonl(id: impl Into<String>, jsonl: &str) -> Result<Self, Joy2Error> {
         let mut records = Vec::new();
@@ -110,6 +122,48 @@ impl ReplayTransport {
     #[must_use]
     pub fn recorded_writes(&self) -> Vec<RecordedWrite> {
         self.writes.lock().expect("writes mutex poisoned").clone()
+    }
+
+    /// Injects an incoming notification packet into all currently open mock notification streams.
+    pub fn push_notification(&self, characteristic: Uuid, payload: &[u8]) -> usize {
+        let mut txs = self.live_txs.lock().expect("live_txs mutex poisoned");
+        txs.retain(|tx| !tx.is_closed());
+        let mut sent = 0usize;
+        for tx in txs.iter() {
+            if tx
+                .send(NotificationPacket {
+                    characteristic,
+                    payload: payload.to_vec(),
+                })
+                .is_ok()
+            {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    pub(crate) fn discovered_device(&self, filter: &ScanFilter) -> Option<DiscoveredDevice> {
+        let kind = filter.matches(Some(self.kind))?;
+        Some(DiscoveredDevice {
+            id: self.device_id.clone(),
+            kind,
+            advertisement: self.advertisement.clone(),
+        })
+    }
+
+    pub(crate) fn open_connection(&self) -> ReplayConnection {
+        ReplayConnection {
+            records: self.records.clone(),
+            subscribed: BTreeSet::new(),
+            writes: Arc::clone(&self.writes),
+            spi_pages: Arc::clone(&self.spi_pages),
+            live_txs: Arc::clone(&self.live_txs),
+            keep_open: self.keep_open,
+            expose_command_response: self.expose_command_response,
+            spi_tx: None,
+            connected: true,
+        }
     }
 }
 
@@ -137,15 +191,11 @@ impl BleScanner for ReplayScanner {
         filter: ScanFilter,
         _timeout: Duration,
     ) -> Result<Vec<DiscoveredDevice>, Joy2Error> {
-        let Some(kind) = filter.matches(Some(self.transport.kind)) else {
-            return Ok(Vec::new());
-        };
-
-        Ok(vec![DiscoveredDevice {
-            id: self.transport.device_id.clone(),
-            kind,
-            advertisement: self.transport.advertisement.clone(),
-        }])
+        Ok(self
+            .transport
+            .discovered_device(&filter)
+            .into_iter()
+            .collect())
     }
 
     async fn connect(&self, id: &DeviceId) -> Result<Box<dyn BleConnection>, Joy2Error> {
@@ -153,15 +203,68 @@ impl BleScanner for ReplayScanner {
             return Err(Joy2Error::DeviceNotFound(id.to_string()));
         }
 
-        Ok(Box::new(ReplayConnection {
-            records: self.transport.records.clone(),
-            subscribed: BTreeSet::new(),
-            writes: Arc::clone(&self.transport.writes),
-            spi_pages: Arc::clone(&self.transport.spi_pages),
-            keep_open: self.transport.keep_open,
-            spi_tx: None,
-            connected: true,
-        }))
+        Ok(Box::new(self.transport.open_connection()))
+    }
+}
+
+/// Multi-device mock [`Transport`] hosting multiple independent [`ReplayTransport`] peripherals.
+#[derive(Debug, Clone, Default)]
+pub struct MultiReplayTransport {
+    devices: Vec<ReplayTransport>,
+}
+
+impl MultiReplayTransport {
+    /// Creates a multi-device transport populated from `devices`.
+    #[must_use]
+    pub fn new(devices: impl IntoIterator<Item = ReplayTransport>) -> Self {
+        Self {
+            devices: devices.into_iter().collect(),
+        }
+    }
+
+    /// Adds a virtual controller peripheral to this transport.
+    pub fn push(&mut self, device: ReplayTransport) {
+        self.devices.push(device);
+    }
+}
+
+#[async_trait]
+impl Transport for MultiReplayTransport {
+    type Scanner = MultiReplayScanner;
+
+    async fn scanner(&self) -> Result<Self::Scanner, Joy2Error> {
+        Ok(MultiReplayScanner {
+            devices: self.devices.clone(),
+        })
+    }
+}
+
+/// Scanner backed by [`MultiReplayTransport`].
+#[derive(Debug, Clone)]
+pub struct MultiReplayScanner {
+    devices: Vec<ReplayTransport>,
+}
+
+#[async_trait]
+impl BleScanner for MultiReplayScanner {
+    async fn discover(
+        &mut self,
+        filter: ScanFilter,
+        _timeout: Duration,
+    ) -> Result<Vec<DiscoveredDevice>, Joy2Error> {
+        Ok(self
+            .devices
+            .iter()
+            .filter_map(|dev| dev.discovered_device(&filter))
+            .collect())
+    }
+
+    async fn connect(&self, id: &DeviceId) -> Result<Box<dyn BleConnection>, Joy2Error> {
+        self.devices
+            .iter()
+            .find(|dev| dev.device_id == *id)
+            .map(|dev| Box::new(dev.open_connection()) as Box<dyn BleConnection>)
+            .ok_or_else(|| Joy2Error::DeviceNotFound(id.to_string()))
     }
 }
 
@@ -171,7 +274,9 @@ pub struct ReplayConnection {
     subscribed: BTreeSet<Uuid>,
     writes: Arc<Mutex<Vec<RecordedWrite>>>,
     spi_pages: Arc<BTreeMap<u32, Vec<u8>>>,
+    live_txs: Arc<Mutex<Vec<mpsc::UnboundedSender<NotificationPacket>>>>,
     keep_open: bool,
+    expose_command_response: bool,
     spi_tx: Option<mpsc::UnboundedSender<NotificationPacket>>,
     connected: bool,
 }
@@ -197,7 +302,7 @@ impl BleConnection for ReplayConnection {
         chars
             .entry(COMMAND_WRITE)
             .or_insert(CharProperties::WRITE | CharProperties::WRITE_WITHOUT_RESPONSE);
-        if !self.spi_pages.is_empty() {
+        if self.expose_command_response || !self.spi_pages.is_empty() {
             chars
                 .entry(COMMAND_RESPONSE)
                 .and_modify(|existing| *existing |= CharProperties::NOTIFY)
@@ -250,13 +355,17 @@ impl BleConnection for ReplayConnection {
             });
         }
 
-        if !self.keep_open && self.spi_pages.is_empty() {
+        if !self.keep_open && !self.expose_command_response && self.spi_pages.is_empty() {
             Ok(Box::pin(stream::iter(packets)))
         } else {
             let (tx, rx) = mpsc::unbounded_channel();
             for pkt in packets {
                 let _ = tx.send(pkt);
             }
+            self.live_txs
+                .lock()
+                .expect("live_txs mutex poisoned")
+                .push(tx.clone());
             self.spi_tx = Some(tx);
             Ok(Box::pin(stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|pkt| (pkt, rx))
