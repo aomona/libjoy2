@@ -45,12 +45,18 @@ fn jc2r_packet(cnt: u8, buttons_byte2: u8, stick: [u8; 3]) -> Vec<u8> {
 
 #[tokio::test]
 async fn controller_hub_streams_three_controllers_simultaneously_and_sleeps_all() {
-    let jc2l = ReplayTransport::from_jsonl("jc2l-hub", include_str!("../../../fixtures/jc2l_sample.jsonl"))
-        .unwrap()
-        .with_keep_open(true);
-    let jc2r = ReplayTransport::from_jsonl("jc2r-hub", include_str!("../../../fixtures/jc2r_sample.jsonl"))
-        .unwrap()
-        .with_keep_open(true);
+    let jc2l = ReplayTransport::from_jsonl(
+        "jc2l-hub",
+        include_str!("../../../fixtures/jc2l_sample.jsonl"),
+    )
+    .unwrap()
+    .with_keep_open(true);
+    let jc2r = ReplayTransport::from_jsonl(
+        "jc2r-hub",
+        include_str!("../../../fixtures/jc2r_sample.jsonl"),
+    )
+    .unwrap()
+    .with_keep_open(true);
     let pro = ReplayTransport::from_jsonl(
         "pro-hub",
         include_str!("../../../fixtures/procon2_sample.jsonl"),
@@ -138,13 +144,11 @@ async fn controller_hub_streams_three_controllers_simultaneously_and_sleeps_all(
 #[tokio::test]
 async fn paired_joycon2_merges_buttons_cross_half_chords_sticks_and_outputs() {
     // Anonymized JC2(L) + JC2(R) SPI flash pages (`HBW00000000001` / `HCW00000000001`).
-    let info_l = decode_hex(
-        "0100484257303030303030303030303100007e056720010802323232aaaaaa9be1e6323232",
-    );
+    let info_l =
+        decode_hex("0100484257303030303030303030303100007e056720010802323232aaaaaa9be1e6323232");
     let cal_l = decode_hex("a6f784fef44b88044c");
-    let info_r = decode_hex(
-        "0100484357303030303030303030303100007e056620010802323232aaaaaaff8c5f323232",
-    );
+    let info_r =
+        decode_hex("0100484357303030303030303030303100007e056620010802323232aaaaaaff8c5f323232");
     // JC2(R) real calibration: center=(2150, 1989) X=[941..=3310] Y=[826..=3217]
     let cal_r = decode_hex("66587c88c44cb9b448");
 
@@ -207,7 +211,11 @@ async fn paired_joycon2_merges_buttons_cross_half_chords_sticks_and_outputs() {
     .await
     .unwrap();
 
-    assert!(pair.capabilities().buttons.contains(Buttons::GL | Buttons::GR));
+    assert!(
+        pair.capabilities()
+            .buttons
+            .contains(Buttons::GL | Buttons::GR)
+    );
     assert!(pair.capabilities().has_left_stick && pair.capabilities().has_right_stick);
     assert!(pair.capabilities().has_mouse_sensor);
 
@@ -295,7 +303,9 @@ async fn paired_joycon2_merges_buttons_cross_half_chords_sticks_and_outputs() {
 
     // LEDs and haptics mirror to both halves.
     pair.set_player_leds(0x03).await.unwrap();
-    pair.play_haptic_pattern(HapticPattern::click()).await.unwrap();
+    pair.play_haptic_pattern(HapticPattern::click())
+        .await
+        .unwrap();
     pair.sleep_and_disconnect().await.unwrap();
 
     for writes in [
@@ -303,11 +313,13 @@ async fn paired_joycon2_merges_buttons_cross_half_chords_sticks_and_outputs() {
         right_transport.recorded_writes(),
     ] {
         assert!(writes.iter().any(|w| {
-            w.characteristic == COMMAND_WRITE && w.data == joy2_protocol::build_set_player_leds(0x03)
+            w.characteristic == COMMAND_WRITE
+                && w.data == joy2_protocol::build_set_player_leds(0x03)
         }));
         assert!(writes.iter().any(|w| {
             w.characteristic == COMMAND_WRITE
-                && w.data == joy2_protocol::build_play_haptic_preset(HapticPreset::Connect.sample_id())
+                && w.data
+                    == joy2_protocol::build_play_haptic_preset(HapticPreset::Connect.sample_id())
         }));
         assert_eq!(
             writes.last().unwrap().data,
@@ -426,5 +438,8 @@ async fn paired_joycon2_partial_disconnect_resets_only_lost_half_preserving_othe
     })
     .await
     .expect("timed out waiting for full pair disconnect");
-    assert_eq!(pair.snapshot().connection_state, PairConnectionState::Disconnected);
+    assert_eq!(
+        pair.snapshot().connection_state,
+        PairConnectionState::Disconnected
+    );
 }

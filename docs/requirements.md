@@ -266,10 +266,10 @@
 - [x] `sleep_and_disconnect()`（出力クリア＋BLEクリーン切断によるスリープ移行）およびシリアライズ可能な `ControllerProfile` 永続化が動作する。
 
 ### Phase 3: 全機能パリティ・マルチデバイス・エコシステム展開
-- [ ] Joy-Con 2 (R) / Pro Controller 2 の NFC / amiibo 読み書きが動作する。
-- [ ] Pro Controller 2 の 3.5mm オーディオ入出力が実験的 feature としてプロトコル仕様に準拠し動作する。
+- [ ] Joy-Con 2 (R) / Pro Controller 2 の NFC / amiibo 読み書きが動作する（NTAG215/NDEF コーデック・状態監視基盤・汎用 `0x91` 送信は実装済み、実機サブコマンドのみ未確定）。
+- [ ] Pro Controller 2 の 3.5mm オーディオ入出力が実験的 feature としてプロトコル仕様に準拠し動作する（入力側ジャック状態・100B CBR Opus 再構成・`.opus` 録音は実機確定済み、出力／TRRS 肉声は未検証）。
 - [x] 複数台同時接続および Joy-Con 2 (L)+(R) 仮想ペア統合（Charging Grip GL/GR 含む）が動作する。
-- [ ] USB 有線トランスポートおよび `libjoy2-ffi`（C ABI）が提供され、他言語からの呼び出しサンプルが動作する。
+- [ ] USB 有線トランスポートおよび `libjoy2-ffi`（C ABI）が提供され、他言語からの呼び出しサンプルが動作する（`README.md`・`LICENSE-MIT`/`LICENSE-APACHE`・サンプルコード・GitHub Actions CI の公開基盤は整備済み）。
 
 ---
 

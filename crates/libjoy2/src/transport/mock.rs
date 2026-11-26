@@ -74,10 +74,7 @@ impl ReplayTransport {
     /// Populates simulated SPI flash pages returned as `0x02 0x01 0x01 0x04` notifications on
     /// [`COMMAND_RESPONSE`] whenever `0x02 0x91 0x01 0x04` reads are written to [`COMMAND_WRITE`].
     #[must_use]
-    pub fn with_spi_flash_pages(
-        mut self,
-        pages: impl IntoIterator<Item = (u32, Vec<u8>)>,
-    ) -> Self {
+    pub fn with_spi_flash_pages(mut self, pages: impl IntoIterator<Item = (u32, Vec<u8>)>) -> Self {
         let mut map = BTreeMap::new();
         for (addr, data) in pages {
             map.insert(addr, data);
@@ -110,9 +107,12 @@ impl ReplayTransport {
             if line.is_empty() {
                 continue;
             }
-            let record = CaptureRecord::from_json_line(line).map_err(|e| Joy2Error::Transport(
-                format!("invalid capture JSONL at line {}: {e}", line_idx + 1),
-            ))?;
+            let record = CaptureRecord::from_json_line(line).map_err(|e| {
+                Joy2Error::Transport(format!(
+                    "invalid capture JSONL at line {}: {e}",
+                    line_idx + 1
+                ))
+            })?;
             records.push(record);
         }
         Ok(Self::from_records(id, records))
@@ -292,7 +292,9 @@ impl BleConnection for ReplayConnection {
         for rec in &self.records {
             let prop = match rec.direction {
                 CaptureDirection::Rx => CharProperties::NOTIFY,
-                CaptureDirection::Tx => CharProperties::WRITE | CharProperties::WRITE_WITHOUT_RESPONSE,
+                CaptureDirection::Tx => {
+                    CharProperties::WRITE | CharProperties::WRITE_WITHOUT_RESPONSE
+                }
             };
             chars
                 .entry(rec.characteristic)

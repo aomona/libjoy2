@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-docs:
+    name: Format, Feature Matrix, Clippy & Rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux BLE system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check core and feature matrix
+        run: |
+          cargo check -p joy2-protocol
+          cargo check -p joy2-protocol --all-features
+          cargo check -p joy2-input
+          cargo check -p libjoy2 --no-default-features --all-targets
+          cargo check -p libjoy2 --no-default-features --features nfc --all-targets
+          cargo check -p libjoy2 --no-default-features --features experimental-audio --all-targets
+
+      - name: Run Clippy across all feature combinations
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy -p libjoy2 --no-default-features --all-targets -- -D warnings
+          cargo clippy -p libjoy2 --no-default-features --features nfc --all-targets -- -D warnings
+          cargo clippy -p libjoy2 --no-default-features --features experimental-audio --all-targets -- -D warnings
+
+      - name: Build documentation without warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --all-features
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux BLE system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run default workspace tests
+        run: cargo test --workspace
+
+      - name: Run all-features workspace tests (replay & phase3 E2E)
+        run: cargo test --workspace --all-features
+
+      - name: Run offline replay example
+        run: cargo run -p libjoy2 --no-default-features --features mock --example offline_replay

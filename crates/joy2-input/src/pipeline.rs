@@ -9,9 +9,7 @@ use crate::stick::{
     DeadzoneConfig, DialConfig, DialEvent, Direction4, Direction8, DirectionConfig,
     StickCalibration, StickConfig, StickProcessor, StickState,
 };
-use joy2_protocol::{
-    Buttons, DecodedInputReport, DeviceKind, Orientation, PowerInfo, StickSide,
-};
+use joy2_protocol::{Buttons, DecodedInputReport, DeviceKind, Orientation, PowerInfo, StickSide};
 
 /// Configuration passed into [`InputPipeline`].
 #[derive(Debug, Clone, PartialEq)]
@@ -150,7 +148,9 @@ impl InputPipeline {
                 },
             )
         });
-        let mouse = caps.has_mouse_sensor.then(|| MouseProcessor::new(config.mouse));
+        let mouse = caps
+            .has_mouse_sensor
+            .then(|| MouseProcessor::new(config.mouse));
         let imu = caps.has_imu.then(|| ImuProcessor::new(config.imu));
 
         Self {
@@ -179,11 +179,7 @@ impl InputPipeline {
     }
 
     /// Processes an incoming decoded input report at virtual timestamp `now_us`.
-    pub fn process_report(
-        &mut self,
-        now_us: u64,
-        report: &DecodedInputReport,
-    ) -> Vec<InputEvent> {
+    pub fn process_report(&mut self, now_us: u64, report: &DecodedInputReport) -> Vec<InputEvent> {
         let mut events = Vec::new();
         self.snapshot.packet_counter = report.packet_counter;
         self.snapshot.power = report.power;
@@ -194,7 +190,10 @@ impl InputPipeline {
             events.push(InputEvent::ChordTriggered(ev));
         }
 
-        for g in self.gestures.update(now_us, report.buttons, suppressed_short) {
+        for g in self
+            .gestures
+            .update(now_us, report.buttons, suppressed_short)
+        {
             events.push(InputEvent::ButtonGesture(g));
         }
 
@@ -485,10 +484,10 @@ mod tests {
 
         let _ = pipe.process_report(0, &make_report(Buttons::ZL, None));
         let evs = pipe.process_report(100_000, &make_report(Buttons::ZL | Buttons::DPAD_UP, None));
-        assert!(evs.iter().any(|e| matches!(
-            e,
-            InputEvent::ChordTriggered(ChordEvent { rule_id: 1, .. })
-        )));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, InputEvent::ChordTriggered(ChordEvent { rule_id: 1, .. })))
+        );
 
         // Releasing both should NOT emit ShortPressed for ZL because it was consumed.
         let rel = pipe.process_report(150_000, &make_report(Buttons::empty(), None));

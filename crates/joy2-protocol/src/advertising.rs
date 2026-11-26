@@ -133,24 +133,28 @@ mod tests {
     #[test]
     fn classifies_real_hardware_0553_manufacturer_payloads() {
         // Real capture for Joy-Con 2 (R): 010003 7e05 6620 ...
-        let jc2r_payload =
-            hex::decode("0100037e0566200001000000000000000f00000000000000").unwrap();
+        let jc2r_payload = hex::decode("0100037e0566200001000000000000000f00000000000000").unwrap();
         let adv_r = AdvertisementInfo {
             local_name: None,
             manufacturer_data: vec![(NINTENDO_BLE_COMPANY_ID, jc2r_payload)],
             ..Default::default()
         };
-        assert_eq!(classify_advertisement(&adv_r), Some(DeviceKind::JoyCon2Right));
+        assert_eq!(
+            classify_advertisement(&adv_r),
+            Some(DeviceKind::JoyCon2Right)
+        );
 
         // Real capture for Joy-Con 2 (L): 010003 7e05 6720 ...
-        let jc2l_payload =
-            hex::decode("0100037e0567200001000000000000000f00000000000000").unwrap();
+        let jc2l_payload = hex::decode("0100037e0567200001000000000000000f00000000000000").unwrap();
         let adv_l = AdvertisementInfo {
             local_name: None,
             manufacturer_data: vec![(NINTENDO_BLE_COMPANY_ID, jc2l_payload)],
             ..Default::default()
         };
-        assert_eq!(classify_advertisement(&adv_l), Some(DeviceKind::JoyCon2Left));
+        assert_eq!(
+            classify_advertisement(&adv_l),
+            Some(DeviceKind::JoyCon2Left)
+        );
 
         let adv_pro = AdvertisementInfo {
             manufacturer_data: vec![(NINTENDO_BLE_COMPANY_ID, vec![0x20, 0x69, 0x00])],

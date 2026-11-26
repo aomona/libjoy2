@@ -173,8 +173,10 @@ impl MouseProcessor {
 
         let active_motion = on_surface || !self.config.require_surface_contact;
         let (mut dx, mut dy, locked_axis) = if active_motion {
-            let mut sx = rx * self.config.sensitivity_x * if self.config.invert_x { -1.0 } else { 1.0 };
-            let mut sy = ry * self.config.sensitivity_y * if self.config.invert_y { -1.0 } else { 1.0 };
+            let mut sx =
+                rx * self.config.sensitivity_x * if self.config.invert_x { -1.0 } else { 1.0 };
+            let mut sy =
+                ry * self.config.sensitivity_y * if self.config.invert_y { -1.0 } else { 1.0 };
 
             let alpha = self.config.smoothing_alpha.clamp(0.01, 1.0);
             if alpha < 1.0 {

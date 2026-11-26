@@ -182,7 +182,8 @@ impl HeadsetOpusAssembler {
         combined.extend_from_slice(&pending.first_half);
         combined.extend_from_slice(&frame.payload);
 
-        let is_silence = combined[..HEADSET_OPUS_SILENCE_PACKET.len()] == HEADSET_OPUS_SILENCE_PACKET
+        let is_silence = combined[..HEADSET_OPUS_SILENCE_PACKET.len()]
+            == HEADSET_OPUS_SILENCE_PACKET
             && combined[HEADSET_OPUS_SILENCE_PACKET.len()..]
                 .iter()
                 .all(|&b| b == 0);
@@ -394,10 +395,22 @@ mod tests {
         assert_eq!(frame.payload.len(), HEADSET_AUDIO_EXPECTED_LEN);
         assert!(frame.payload.iter().all(|&b| b == 0x5A));
 
-        assert_eq!(HeadsetJackState::from_byte(0x00), HeadsetJackState::Disconnected);
-        assert_eq!(HeadsetJackState::from_byte(0x04), HeadsetJackState::Detecting);
-        assert_eq!(HeadsetJackState::from_byte(0x05), HeadsetJackState::Headphones);
-        assert_eq!(HeadsetJackState::from_byte(0x0D), HeadsetJackState::Headphones);
+        assert_eq!(
+            HeadsetJackState::from_byte(0x00),
+            HeadsetJackState::Disconnected
+        );
+        assert_eq!(
+            HeadsetJackState::from_byte(0x04),
+            HeadsetJackState::Detecting
+        );
+        assert_eq!(
+            HeadsetJackState::from_byte(0x05),
+            HeadsetJackState::Headphones
+        );
+        assert_eq!(
+            HeadsetJackState::from_byte(0x0D),
+            HeadsetJackState::Headphones
+        );
         assert_eq!(
             HeadsetJackState::from_byte(0x07),
             HeadsetJackState::HeadsetWithMic

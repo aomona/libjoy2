@@ -448,7 +448,8 @@ impl ImuProcessor {
             self.raw_orientation = self.raw_orientation.mul(delta_q).normalized();
         }
 
-        if self.initialized && (a2_norm - 1.0).abs() < 0.35
+        if self.initialized
+            && (a2_norm - 1.0).abs() < 0.35
             && let Some(a2_unit) = a2.normalized()
         {
             let accel_world = self.raw_orientation.rotate_vec3(a2_unit);
@@ -569,7 +570,9 @@ fn classify_tilt(
     hysteresis_deg: f32,
 ) -> ImuTiltDirection {
     // Express world +Z (up) in controller body coordinates to avoid Euler gimbal-lock flutter near ±90° pitch.
-    let local_up = orientation.conjugate().rotate_vec3(Vec3::new(0.0, 0.0, 1.0));
+    let local_up = orientation
+        .conjugate()
+        .rotate_vec3(Vec3::new(0.0, 0.0, 1.0));
     let total_tilt_deg = local_up.z.clamp(-1.0, 1.0).acos() * (180.0 / PI);
     let roll_comp = local_up.y; // + when rolled Right
     let pitch_comp = -local_up.x; // + when pitched Forward
@@ -625,12 +628,7 @@ mod tests {
     use super::*;
     use joy2_protocol::ImuSampleRaw;
 
-    fn make_motion(
-        ts_ms: u16,
-        delta_ms: u16,
-        accel: [i16; 3],
-        gyro: [i16; 3],
-    ) -> MotionBlockRaw {
+    fn make_motion(ts_ms: u16, delta_ms: u16, accel: [i16; 3], gyro: [i16; 3]) -> MotionBlockRaw {
         MotionBlockRaw {
             timestamp_ms: ts_ms,
             delta_ms,
@@ -701,10 +699,7 @@ mod tests {
         let recentered = proc.state().unwrap();
         assert!(recentered.euler.yaw_deg.abs() < 0.01);
 
-        let after = proc.process(
-            1_025_000,
-            make_motion(1025, 25, [0, 0, 4096], [0, 0, 0]),
-        );
+        let after = proc.process(1_025_000, make_motion(1025, 25, [0, 0, 4096], [0, 0, 0]));
         assert!(after.state.euler.yaw_deg.abs() < 0.5);
     }
 
@@ -745,22 +740,25 @@ mod tests {
         // Shake spike (2.5G = 10240 LSB) at t=100ms, another spike at t=200ms (cooldown suppressed),
         // then another at t=450ms (triggers).
         let s1 = proc.process(100_000, make_motion(100, 25, [0, 0, 10240], [0, 0, 0]));
-        assert!(s1
-            .gestures
-            .iter()
-            .any(|g| matches!(g.kind, ImuGestureKind::ShakeDetected { peak_g } if peak_g >= 2.4)));
+        assert!(
+            s1.gestures.iter().any(
+                |g| matches!(g.kind, ImuGestureKind::ShakeDetected { peak_g } if peak_g >= 2.4)
+            )
+        );
 
         let s2 = proc.process(200_000, make_motion(200, 25, [0, 0, 10240], [0, 0, 0]));
-        assert!(!s2
-            .gestures
-            .iter()
-            .any(|g| matches!(g.kind, ImuGestureKind::ShakeDetected { .. })));
+        assert!(
+            !s2.gestures
+                .iter()
+                .any(|g| matches!(g.kind, ImuGestureKind::ShakeDetected { .. }))
+        );
 
         let s3 = proc.process(450_000, make_motion(450, 25, [0, 0, 10240], [0, 0, 0]));
-        assert!(s3
-            .gestures
-            .iter()
-            .any(|g| matches!(g.kind, ImuGestureKind::ShakeDetected { .. })));
+        assert!(
+            s3.gestures
+                .iter()
+                .any(|g| matches!(g.kind, ImuGestureKind::ShakeDetected { .. }))
+        );
     }
 
     #[test]
@@ -823,10 +821,11 @@ mod tests {
                 i * 25_000,
                 make_motion(i as u16 * 25, 25, [0, 0, 4096], [slow_lsb, 0, 0]),
             );
-            assert!(!out
-                .gestures
-                .iter()
-                .any(|g| matches!(g.kind, ImuGestureKind::TwistDial { .. })));
+            assert!(
+                !out.gestures
+                    .iter()
+                    .any(|g| matches!(g.kind, ImuGestureKind::TwistDial { .. }))
+            );
         }
 
         // +125 dps over 10 * 25ms = 31.25 deg -> 2 positive steps (30.0 deg total).

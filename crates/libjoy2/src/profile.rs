@@ -111,7 +111,10 @@ mod tests {
         let profile = sample_profile();
         let cfg = profile.to_controller_config();
         assert_eq!(cfg.input.orientation, Orientation::Vertical);
-        assert_eq!(cfg.input.left_calibration, profile.left_calibration.unwrap());
+        assert_eq!(
+            cfg.input.left_calibration,
+            profile.left_calibration.unwrap()
+        );
         assert_eq!(cfg.feature_mask, Some(FeatureMask::ALL));
     }
 

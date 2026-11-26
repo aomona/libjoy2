@@ -12,7 +12,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
-repository = "https://example.invalid/libjoy2"
+repository = "https://github.com/aomona/libjoy2"
+readme = "README.md"
+keywords = ["nintendo", "switch2", "joycon", "bluetooth", "ble"]
+categories = ["hardware-support", "game-development"]
 
 [workspace.dependencies]
 async-trait = "0.1"
@@ -29,6 +32,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = "1"
 
-joy2-protocol = { path = "crates/joy2-protocol" }
-joy2-input = { path = "crates/joy2-input" }
-libjoy2 = { path = "crates/libjoy2" }
+joy2-protocol = { version = "0.1.0", path = "crates/joy2-protocol" }
+joy2-input = { version = "0.1.0", path = "crates/joy2-input" }
+libjoy2 = { version = "0.1.0", path = "crates/libjoy2" }

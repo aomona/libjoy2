@@ -14,9 +14,7 @@ pub mod stick;
 
 pub use chord::{ChordEngine, ChordEvent, ChordMode, ChordRule};
 pub use failsafe::{FailsafeSummary, FailsafeTracker};
-pub use gesture::{
-    ButtonGestureEngine, ButtonGestureEvent, ButtonGestureKind, GestureConfig,
-};
+pub use gesture::{ButtonGestureEngine, ButtonGestureEvent, ButtonGestureKind, GestureConfig};
 pub use imu::{
     ACCEL_LSB_PER_G, DEFAULT_GYRO_DPS_PER_LSB, EulerAngles, ImuConfig, ImuGestureEvent,
     ImuGestureKind, ImuProcessOutput, ImuProcessor, ImuState, ImuTiltDirection, ImuTwistAxis,

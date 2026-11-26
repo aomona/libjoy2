@@ -313,7 +313,10 @@ mod tests {
         assert!(jc_l.has_mouse_sensor);
         assert!(!jc_l.has_nfc);
         assert!(!jc_l.has_audio_jack);
-        assert!(jc_l.buttons.contains(Buttons::SL | Buttons::SR | Buttons::ZL));
+        assert!(
+            jc_l.buttons
+                .contains(Buttons::SL | Buttons::SR | Buttons::ZL)
+        );
         assert!(!jc_l.buttons.contains(Buttons::C));
 
         let jc_r = DeviceKind::JoyCon2Right.capabilities();
@@ -321,7 +324,10 @@ mod tests {
         assert!(jc_r.has_right_stick);
         assert!(jc_r.has_mouse_sensor);
         assert!(jc_r.has_nfc);
-        assert!(jc_r.buttons.contains(Buttons::C | Buttons::HOME | Buttons::ZR));
+        assert!(
+            jc_r.buttons
+                .contains(Buttons::C | Buttons::HOME | Buttons::ZR)
+        );
 
         let pro = DeviceKind::ProController2.capabilities();
         assert!(pro.has_left_stick && pro.has_right_stick);

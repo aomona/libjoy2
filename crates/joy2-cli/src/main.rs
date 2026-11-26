@@ -17,9 +17,8 @@ use libjoy2::{
     AudioEvent, BleConnection, BleScanner, Button, Buttons, CharProperties, ChordMode, ChordRule,
     ConnectionState, Controller, ControllerConfig, ControllerEvent, DiscoveredDevice, GattProfile,
     GestureConfig, HapticPattern, HeadsetJackState, ImuConfig, InputEvent, Joy2Error, Joy2Manager,
-    MouseAxisLock, MouseConfig, NfcEvent, Orientation, PairConnectionState, PairSide,
-    PairedConfig, PairedEvent, PairedJoyCon2, PlayerLedMask, PlayerLedPattern, ScanFilter,
-    Transport, WriteMode,
+    MouseAxisLock, MouseConfig, NfcEvent, Orientation, PairConnectionState, PairSide, PairedConfig,
+    PairedEvent, PairedJoyCon2, PlayerLedMask, PlayerLedPattern, ScanFilter, Transport, WriteMode,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -30,7 +29,11 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
-#[command(name = "joy2-cli", version, about = "Nintendo Switch 2 BLE probe & diagnostic CLI")]
+#[command(
+    name = "joy2-cli",
+    version,
+    about = "Nintendo Switch 2 BLE probe & diagnostic CLI"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -145,7 +148,7 @@ enum Commands {
         /// Enable IMU wrist-twist dial step detection (15 deg/step around roll axis)
         #[arg(long)]
         twist_dial: bool,
-        /// Minimum interval in milliseconds between printed [IMU] attitude lines
+        /// Minimum interval in milliseconds between printed `[IMU]` attitude lines
         #[arg(long, default_value_t = 250)]
         imu_interval_ms: u64,
         /// Read and apply factory analog stick calibration from SPI flash upon connecting
@@ -199,7 +202,7 @@ enum Commands {
         /// Print continuous analog stick movement events
         #[arg(long)]
         show_sticks: bool,
-        /// Minimum interval in milliseconds between printed [L-IMU]/[R-IMU] lines
+        /// Minimum interval in milliseconds between printed `[L-IMU]`/`[R-IMU]` lines
         #[arg(long, default_value_t = 250)]
         imu_interval_ms: u64,
     },
@@ -559,11 +562,13 @@ async fn cmd_info(
 
     println!("\n=== Factory Device Info ({}) ===", controller.kind());
     println!("Serial Number : {}", info.serial_number);
-    println!("VID / PID     : {:#06x} / {:#06x}", info.vendor_id, info.product_id);
+    println!(
+        "VID / PID     : {:#06x} / {:#06x}",
+        info.vendor_id, info.product_id
+    );
     println!("Hardware Flags: {:02x?}", info.hardware_flags);
-    let fmt_color = |c: Option<libjoy2::RgbColor>| {
-        c.map_or_else(|| "none".to_owned(), |rgb| rgb.to_string())
-    };
+    let fmt_color =
+        |c: Option<libjoy2::RgbColor>| c.map_or_else(|| "none".to_owned(), |rgb| rgb.to_string());
     println!("Body Color    : {}", fmt_color(info.body_color));
     println!("Button Color  : {}", fmt_color(info.button_color));
     println!("Accent Color  : {}", fmt_color(info.accent_color));
@@ -660,8 +665,7 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
         .map_err(Joy2Error::Transport)?;
 
     let show_imu = opts.sensors || opts.imu || opts.twist_dial || opts.feature_mask.is_some();
-    let show_mouse =
-        opts.sensors || opts.mouse || opts.mouse_slider || opts.feature_mask.is_some();
+    let show_mouse = opts.sensors || opts.mouse || opts.mouse_slider || opts.feature_mask.is_some();
     let active_mask = parsed_mask.or_else(|| (show_imu || show_mouse).then_some(FeatureMask::ALL));
 
     let manager = Joy2Manager::new().await?;
@@ -670,7 +674,10 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
         target_kinds: None,
     };
 
-    println!("Scanning for Switch 2 controller ({}s)...", opts.scan_timeout_secs);
+    println!(
+        "Scanning for Switch 2 controller ({}s)...",
+        opts.scan_timeout_secs
+    );
     let devices = manager
         .scan_with_filter(filter, Duration::from_secs(opts.scan_timeout_secs))
         .await?;
@@ -755,9 +762,8 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
         println!("Activated feature mask: {:#04x}", mask.bits());
     }
     if opts.blink_leds {
-        let mask = PlayerLedMask::from_bits_retain(
-            parsed_leds.unwrap_or(PlayerLedMask::LED_1.bits()),
-        );
+        let mask =
+            PlayerLedMask::from_bits_retain(parsed_leds.unwrap_or(PlayerLedMask::LED_1.bits()));
         println!("Blinking player LEDs (mask={:#04x}, 400ms)...", mask.bits());
         controller
             .set_player_led_pattern(PlayerLedPattern::Blink {
@@ -922,10 +928,7 @@ async fn cmd_pair(opts: PairOptions) -> Result<(), Joy2Error> {
             mode: ChordMode::Immediate,
         });
 
-    println!(
-        "Connecting pair: L={} | R={}...",
-        left_dev.id, right_dev.id
-    );
+    println!("Connecting pair: L={} | R={}...", left_dev.id, right_dev.id);
     let (pair, mut events) =
         PairedJoyCon2::connect(&manager, &left_dev.id, &right_dev.id, half_cfg, pair_cfg).await?;
 
@@ -941,10 +944,12 @@ async fn cmd_pair(opts: PairOptions) -> Result<(), Joy2Error> {
     );
 
     if opts.blink_leds {
-        let mask = PlayerLedMask::from_bits_retain(
-            parsed_leds.unwrap_or(PlayerLedMask::LED_1.bits()),
+        let mask =
+            PlayerLedMask::from_bits_retain(parsed_leds.unwrap_or(PlayerLedMask::LED_1.bits()));
+        println!(
+            "Blinking player LEDs on both halves (mask={:#04x}, 400ms)...",
+            mask.bits()
         );
-        println!("Blinking player LEDs on both halves (mask={:#04x}, 400ms)...", mask.bits());
         pair.set_player_led_pattern(PlayerLedPattern::Blink {
             mask,
             off_mask: PlayerLedMask::empty(),
@@ -957,7 +962,8 @@ async fn cmd_pair(opts: PairOptions) -> Result<(), Joy2Error> {
     }
     if opts.double_tap_rumble {
         println!("Playing double-tap haptic pattern on both halves...");
-        pair.play_haptic_pattern(HapticPattern::double_tap()).await?;
+        pair.play_haptic_pattern(HapticPattern::double_tap())
+            .await?;
     }
     if opts.factory_cal {
         let applied = pair.apply_factory_stick_calibrations().await?;
@@ -1032,13 +1038,13 @@ fn select_kind_device<'a>(
         return select_target_device(devices, Some(id));
     }
 
-    let matching: Vec<&DiscoveredDevice> = devices
-        .iter()
-        .filter(|d| d.kind == expected_kind)
-        .collect();
+    let matching: Vec<&DiscoveredDevice> =
+        devices.iter().filter(|d| d.kind == expected_kind).collect();
     match matching.len() {
         0 => {
-            println!("Could not find {expected_kind} during scan (put it in sync pairing mode or pass `{flag_name}`).");
+            println!(
+                "Could not find {expected_kind} during scan (put it in sync pairing mode or pass `{flag_name}`)."
+            );
             print_no_device_hints(false);
             Ok(None)
         }
@@ -1266,14 +1272,22 @@ async fn cmd_nfc(opts: NfcOptions) -> Result<(), Joy2Error> {
         let raw = fs::read(dump_path).map_err(|e| {
             Joy2Error::Transport(format!("failed to read {}: {e}", dump_path.display()))
         })?;
-        let img = Ntag215Image::from_bytes(&raw).map_err(|e| Joy2Error::Transport(e.to_string()))?;
-        let uid = NfcUid::from_slice(&img.uid()).map_err(|e| Joy2Error::Transport(e.to_string()))?;
+        let img =
+            Ntag215Image::from_bytes(&raw).map_err(|e| Joy2Error::Transport(e.to_string()))?;
+        let uid =
+            NfcUid::from_slice(&img.uid()).map_err(|e| Joy2Error::Transport(e.to_string()))?;
         println!("\n=== NTAG215 Dump ({}) ===", dump_path.display());
-        println!("UID            : {uid} (BCC valid: {})", img.verify_uid_bcc());
+        println!(
+            "UID            : {uid} (BCC valid: {})",
+            img.verify_uid_bcc()
+        );
         if let Some(pwd) = uid.amiibo_write_password() {
             println!("Write Password : {}", hex::encode(pwd));
         }
-        println!("CC (Page 3)    : {}", hex::encode(img.capability_container()));
+        println!(
+            "CC (Page 3)    : {}",
+            hex::encode(img.capability_container())
+        );
         if let Some(amiibo) = img.amiibo_model_id() {
             println!(
                 "Amiibo Model   : {} (char={:#06x} var={:#04x} type={:#04x} model={:#06x} series={:#04x})",
@@ -1306,9 +1320,12 @@ async fn cmd_nfc(opts: NfcOptions) -> Result<(), Joy2Error> {
         return Ok(());
     }
 
-    let Some(controller) =
-        connect_single_controller(opts.id.as_deref(), opts.scan_timeout_secs, ControllerConfig::default())
-            .await?
+    let Some(controller) = connect_single_controller(
+        opts.id.as_deref(),
+        opts.scan_timeout_secs,
+        ControllerConfig::default(),
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -1425,9 +1442,12 @@ async fn cmd_audio(opts: AudioOptions) -> Result<(), Joy2Error> {
         .map_err(Joy2Error::Transport)?
         .map(FeatureMask::from_bits_retain);
 
-    let Some(controller) =
-        connect_single_controller(opts.id.as_deref(), opts.scan_timeout_secs, ControllerConfig::default())
-            .await?
+    let Some(controller) = connect_single_controller(
+        opts.id.as_deref(),
+        opts.scan_timeout_secs,
+        ControllerConfig::default(),
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -1632,7 +1652,10 @@ async fn cmd_probe(opts: ProbeOptions) -> Result<(), Joy2Error> {
         target_kinds: None,
     };
 
-    println!("Scanning for target device ({}s)...", opts.scan_timeout_secs);
+    println!(
+        "Scanning for target device ({}s)...",
+        opts.scan_timeout_secs
+    );
     let devices = scanner
         .discover(filter, Duration::from_secs(opts.scan_timeout_secs))
         .await?;
@@ -1985,7 +2008,9 @@ fn write_capture_record(
     Ok(())
 }
 
-fn open_capture_writer(path: Option<&std::path::Path>) -> Result<Option<BufWriter<File>>, Joy2Error> {
+fn open_capture_writer(
+    path: Option<&std::path::Path>,
+) -> Result<Option<BufWriter<File>>, Joy2Error> {
     let Some(path) = path else {
         return Ok(None);
     };
@@ -1996,9 +2021,8 @@ fn open_capture_writer(path: Option<&std::path::Path>) -> Result<Option<BufWrite
             Joy2Error::Transport(format!("failed to create {}: {e}", parent.display()))
         })?;
     }
-    let file = File::create(path).map_err(|e| {
-        Joy2Error::Transport(format!("failed to create {}: {e}", path.display()))
-    })?;
+    let file = File::create(path)
+        .map_err(|e| Joy2Error::Transport(format!("failed to create {}: {e}", path.display())))?;
     Ok(Some(BufWriter::new(file)))
 }
 
@@ -2245,7 +2269,11 @@ fn print_packet_line(
 
     let parsed_summary = if char_uuid == INPUT_PROCON2_HEADSET {
         if let Ok((dec, frame)) = decode_procon2_headset_report(payload) {
-            let btns: Vec<String> = dec.buttons.iter_buttons().map(|b| format!("{b:?}")).collect();
+            let btns: Vec<String> = dec
+                .buttons
+                .iter_buttons()
+                .map(|b| format!("{b:?}"))
+                .collect();
             let l_str = dec
                 .left_stick
                 .map_or_else(String::new, |s| format!(" L=({},{})", s.x, s.y));
@@ -2265,7 +2293,11 @@ fn print_packet_line(
             format!("headset_raw len={}", payload.len())
         }
     } else if let Ok(dec) = decode_input_report(char_uuid, kind, payload) {
-        let btns: Vec<String> = dec.buttons.iter_buttons().map(|b| format!("{b:?}")).collect();
+        let btns: Vec<String> = dec
+            .buttons
+            .iter_buttons()
+            .map(|b| format!("{b:?}"))
+            .collect();
         let l_str = dec
             .left_stick
             .map_or_else(String::new, |s| format!(" L=({},{})", s.x, s.y));
@@ -2370,12 +2402,12 @@ fn parse_hex_bytes(raw: &str) -> Result<Vec<u8>, String> {
 
 fn parse_nfc_cmd_spec(raw: &str) -> Result<(u8, u8, Vec<u8>), String> {
     let mut parts = raw.splitn(3, ':');
-    let cmd_str = parts.next().ok_or_else(|| {
-        format!("invalid --send `{raw}` (expected CMD:SUBCMD[:HEX_PAYLOAD])")
-    })?;
-    let subcmd_str = parts.next().ok_or_else(|| {
-        format!("invalid --send `{raw}` (expected CMD:SUBCMD[:HEX_PAYLOAD])")
-    })?;
+    let cmd_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid --send `{raw}` (expected CMD:SUBCMD[:HEX_PAYLOAD])"))?;
+    let subcmd_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid --send `{raw}` (expected CMD:SUBCMD[:HEX_PAYLOAD])"))?;
     let cmd = parse_hex_u8(cmd_str)?;
     let subcmd = parse_hex_u8(subcmd_str)?;
     let payload = match parts.next() {
@@ -2413,7 +2445,9 @@ fn print_no_device_hints(scanned_all: bool) {
     eprintln!("Hints:");
     eprintln!("  1. Hold the controller's SYNC button until the player LEDs flash.");
     eprintln!("  2. Do NOT pair the controller in macOS/Windows Bluetooth settings beforehand.");
-    eprintln!("  3. On macOS, ensure your Terminal/IDE is allowed under System Settings > Privacy & Security > Bluetooth.");
+    eprintln!(
+        "  3. On macOS, ensure your Terminal/IDE is allowed under System Settings > Privacy & Security > Bluetooth."
+    );
     if !scanned_all {
         eprintln!("  4. Retry with `--all` to verify whether any BLE peripherals are visible.");
     }
@@ -2435,16 +2469,25 @@ mod tests {
     fn parses_hex_and_spi_read_specs() {
         assert_eq!(parse_hex_u8("0x03").unwrap(), 0x03);
         assert_eq!(parse_hex_u8("FF").unwrap(), 0xFF);
-        assert_eq!(parse_spi_read_spec("0x13000:0x40").unwrap(), (0x13000, 0x40));
+        assert_eq!(
+            parse_spi_read_spec("0x13000:0x40").unwrap(),
+            (0x13000, 0x40)
+        );
         assert_eq!(parse_spi_read_spec("130A8:18").unwrap(), (0x130A8, 0x18));
         assert!(parse_spi_read_spec("13000").is_err());
-        assert_eq!(parse_hex_bytes("0x0c 91_01").unwrap(), vec![0x0c, 0x91, 0x01]);
+        assert_eq!(
+            parse_hex_bytes("0x0c 91_01").unwrap(),
+            vec![0x0c, 0x91, 0x01]
+        );
         assert!(parse_hex_bytes("   ").is_err());
         assert_eq!(
             parse_nfc_cmd_spec("0x04:0x01:de ad").unwrap(),
             (0x04, 0x01, vec![0xde, 0xad])
         );
-        assert_eq!(parse_nfc_cmd_spec("02:91").unwrap(), (0x02, 0x91, Vec::new()));
+        assert_eq!(
+            parse_nfc_cmd_spec("02:91").unwrap(),
+            (0x02, 0x91, Vec::new())
+        );
         assert!(parse_nfc_cmd_spec("0x04").is_err());
     }
 }

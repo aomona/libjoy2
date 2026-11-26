@@ -149,16 +149,16 @@ impl<T: Transport> Joy2Manager<T> {
             })?;
             conn.subscribe(input_uuid).await?;
 
-            let has_command_response =
-                if let Some(ch) = profile.find_characteristic(COMMAND_RESPONSE)
-                    && (ch.properties.contains(CharProperties::NOTIFY)
-                        || ch.properties.contains(CharProperties::INDICATE))
-                {
-                    conn.subscribe(COMMAND_RESPONSE).await?;
-                    true
-                } else {
-                    false
-                };
+            let has_command_response = if let Some(ch) =
+                profile.find_characteristic(COMMAND_RESPONSE)
+                && (ch.properties.contains(CharProperties::NOTIFY)
+                    || ch.properties.contains(CharProperties::INDICATE))
+            {
+                conn.subscribe(COMMAND_RESPONSE).await?;
+                true
+            } else {
+                false
+            };
 
             let has_headset_input = profile
                 .find_characteristic(INPUT_PROCON2_HEADSET)

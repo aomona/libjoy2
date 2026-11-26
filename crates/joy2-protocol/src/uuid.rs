@@ -168,14 +168,26 @@ mod tests {
 
     #[test]
     fn input_and_output_uuid_helpers_work() {
-        assert_eq!(input_uuid_for(DeviceKind::JoyCon2Left), Some(INPUT_JOYCON2_L));
+        assert_eq!(
+            input_uuid_for(DeviceKind::JoyCon2Left),
+            Some(INPUT_JOYCON2_L)
+        );
         assert_eq!(
             kind_from_input_uuid(INPUT_JOYCON2_R),
             DeviceKind::JoyCon2Right
         );
-        assert_eq!(output_uuid_for(DeviceKind::JoyCon2Left), Some(OUTPUT_JOYCON2_L));
-        assert_eq!(output_uuid_for(DeviceKind::JoyCon2Right), Some(OUTPUT_JOYCON2_R));
-        assert_eq!(output_uuid_for(DeviceKind::ProController2), Some(OUTPUT_PROCON2));
+        assert_eq!(
+            output_uuid_for(DeviceKind::JoyCon2Left),
+            Some(OUTPUT_JOYCON2_L)
+        );
+        assert_eq!(
+            output_uuid_for(DeviceKind::JoyCon2Right),
+            Some(OUTPUT_JOYCON2_R)
+        );
+        assert_eq!(
+            output_uuid_for(DeviceKind::ProController2),
+            Some(OUTPUT_PROCON2)
+        );
         assert!(is_known_input_uuid(INPUT_COMMON));
         assert!(is_known_input_uuid(INPUT_PROCON2));
         assert!(is_known_input_uuid(INPUT_PROCON2_HEADSET));

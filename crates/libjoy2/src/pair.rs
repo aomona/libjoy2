@@ -220,8 +220,11 @@ impl PairedJoyCon2 {
             )));
         }
 
-        let capabilities =
-            combined_capabilities(left.capabilities(), right.capabilities(), config.charging_grip);
+        let capabilities = combined_capabilities(
+            left.capabilities(),
+            right.capabilities(),
+            config.charging_grip,
+        );
         let pipeline = InputPipeline::new(DeviceKind::ProController2, config.input);
 
         let left_snap = left.snapshot();
@@ -279,7 +282,9 @@ impl PairedJoyCon2 {
         pair_config: PairedConfig,
     ) -> Result<(Self, broadcast::Receiver<PairedEvent>), Joy2Error> {
         let half_cfg = half_config.with_emit_raw_reports(true);
-        let (left, left_events) = manager.connect_with_events(left_id, half_cfg.clone()).await?;
+        let (left, left_events) = manager
+            .connect_with_events(left_id, half_cfg.clone())
+            .await?;
         let (right, right_events) = match manager.connect_with_events(right_id, half_cfg).await {
             Ok(res) => res,
             Err(err) => {
@@ -288,7 +293,13 @@ impl PairedJoyCon2 {
             }
         };
 
-        match Self::from_controllers(left.clone(), left_events, right.clone(), right_events, pair_config) {
+        match Self::from_controllers(
+            left.clone(),
+            left_events,
+            right.clone(),
+            right_events,
+            pair_config,
+        ) {
             Ok(pair) => Ok(pair),
             Err(err) => {
                 let _ = tokio::join!(left.disconnect(), right.disconnect());
@@ -546,9 +557,9 @@ async fn run_pair_actor(
     let mut packet_counter = 0u8;
 
     while left.open || right.open {
-        let next_sleep = pipeline
-            .next_deadline_us()
-            .map(|deadline_us| tokio::time::sleep_until(start + Duration::from_micros(deadline_us)));
+        let next_sleep = pipeline.next_deadline_us().map(|deadline_us| {
+            tokio::time::sleep_until(start + Duration::from_micros(deadline_us))
+        });
         tokio::pin!(next_sleep);
 
         tokio::select! {

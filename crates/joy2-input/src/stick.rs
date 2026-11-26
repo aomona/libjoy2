@@ -225,7 +225,9 @@ impl DeadzoneConfig {
 
         let span = (self.outer_radial - self.inner_radial).max(1e-5);
         let linear = ((r - self.inner_radial) / span).clamp(0.0, 1.0);
-        let curved = linear.powf(self.response_exponent.max(0.01)).clamp(0.0, 1.0);
+        let curved = linear
+            .powf(self.response_exponent.max(0.01))
+            .clamp(0.0, 1.0);
         let scale = curved / r;
 
         let out_norm = StickNormalized {
@@ -565,15 +567,17 @@ impl StickProcessor {
             normalized: StickNormalized::default(),
             polar: StickPolar::default(),
         };
-        let moved = self.last_state.is_some_and(|prev| {
-            prev.normalized.x.abs() > 1e-4 || prev.normalized.y.abs() > 1e-4
-        });
+        let moved = self
+            .last_state
+            .is_some_and(|prev| prev.normalized.x.abs() > 1e-4 || prev.normalized.y.abs() > 1e-4);
         self.last_state = Some(neutral_state);
 
-        let dir4_change = (self.dir4 != Direction4::Neutral).then_some((self.dir4, Direction4::Neutral));
+        let dir4_change =
+            (self.dir4 != Direction4::Neutral).then_some((self.dir4, Direction4::Neutral));
         self.dir4 = Direction4::Neutral;
 
-        let dir8_change = (self.dir8 != Direction8::Neutral).then_some((self.dir8, Direction8::Neutral));
+        let dir8_change =
+            (self.dir8 != Direction8::Neutral).then_some((self.dir8, Direction8::Neutral));
         self.dir8 = Direction8::Neutral;
 
         StickProcessOutput {

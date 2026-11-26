@@ -36,7 +36,9 @@ pub enum ProtocolError {
     PayloadTooShort { expected: usize, actual: usize },
     #[error("invalid hex payload in capture record: {0}")]
     InvalidHex(String),
-    #[error("unexpected command response header (cmd={cmd:#04x}, dir={dir:#04x}, subcmd={subcmd:#04x})")]
+    #[error(
+        "unexpected command response header (cmd={cmd:#04x}, dir={dir:#04x}, subcmd={subcmd:#04x})"
+    )]
     UnexpectedResponseHeader { cmd: u8, dir: u8, subcmd: u8 },
     #[error("unsupported or unknown device kind for input decoding: {0}")]
     UnsupportedDeviceKind(DeviceKind),
@@ -263,7 +265,9 @@ fn decode_joycon2_sensors(
     let motion_start = motion_len_offset + 1;
     let motion = (payload.len() >= motion_start + MOTION_BLOCK_LEN
         && payload[motion_len_offset] == MOTION_BLOCK_LEN as u8)
-        .then(|| MotionBlockRaw::parse(&payload[motion_start..motion_start + MOTION_BLOCK_LEN]).ok())
+        .then(|| {
+            MotionBlockRaw::parse(&payload[motion_start..motion_start + MOTION_BLOCK_LEN]).ok()
+        })
         .flatten();
     (sensor_flags, mouse, motion)
 }
@@ -836,8 +840,7 @@ mod tests {
             pkt[0x0F] = MOTION_BLOCK_LEN as u8;
             pkt[0x10..0x38].copy_from_slice(&block);
 
-            let decoded =
-                decode_input_report(INPUT_JOYCON2_R, DeviceKind::Unknown, &pkt).unwrap();
+            let decoded = decode_input_report(INPUT_JOYCON2_R, DeviceKind::Unknown, &pkt).unwrap();
             assert_eq!(decoded.sensor_flags, 0x38);
             assert_eq!(decoded.nfc_status, Some(0x00));
             let mouse = decoded.mouse.expect("mouse present");
@@ -845,12 +848,14 @@ mod tests {
             assert_eq!(mouse.dy, 34);
             assert_eq!(mouse.surface_quality, 0x10);
             assert!(mouse.is_on_surface());
-            assert!(!MouseRaw {
-                dx: 0,
-                dy: 0,
-                surface_quality: 0x4d,
-            }
-            .is_on_surface());
+            assert!(
+                !MouseRaw {
+                    dx: 0,
+                    dy: 0,
+                    surface_quality: 0x4d,
+                }
+                .is_on_surface()
+            );
 
             let motion = decoded.motion.expect("motion present");
             assert_eq!(motion.timestamp_ms, *ts);

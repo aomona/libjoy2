@@ -15,6 +15,8 @@ use joy2_input::{
     InputPipelineConfig, InputSnapshot, MouseConfig, Orientation, SpiFlashResponse,
     StickCalibration, StickSide,
 };
+#[cfg(feature = "nfc")]
+use joy2_protocol::NfcProcessorState;
 #[cfg(feature = "experimental-audio")]
 use joy2_protocol::uuid::INPUT_PROCON2_HEADSET;
 use joy2_protocol::uuid::{COMMAND_RESPONSE, COMMAND_WRITE, output_uuid_for};
@@ -22,8 +24,6 @@ use joy2_protocol::uuid::{COMMAND_RESPONSE, COMMAND_WRITE, output_uuid_for};
 use joy2_protocol::{
     AudioConfig, HeadsetJackState, HeadsetOpusAssembler, decode_procon2_headset_report,
 };
-#[cfg(feature = "nfc")]
-use joy2_protocol::NfcProcessorState;
 use joy2_protocol::{
     Capabilities, DecodedInputReport, DeviceKind, FeatureMask, HapticPreset, PlayerLedMask,
     PowerInfo, SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL,
@@ -47,10 +47,7 @@ pub enum HapticPattern {
     /// Single haptic pulse.
     Single(HapticPreset),
     /// Two pulses separated by `gap`.
-    DoubleTap {
-        preset: HapticPreset,
-        gap: Duration,
-    },
+    DoubleTap { preset: HapticPreset, gap: Duration },
     /// Up to `count` pulses spaced by `interval`.
     Burst {
         preset: HapticPreset,
@@ -729,9 +726,9 @@ impl Controller {
 
     /// Sets the 4-bit player LED mask (bits `0..=3`) using `0x09 0x91`.
     pub async fn set_player_leds(&self, led_mask: u8) -> Result<(), Joy2Error> {
-        self.set_player_led_pattern(PlayerLedPattern::Solid(
-            PlayerLedMask::from_bits_retain(led_mask),
-        ))
+        self.set_player_led_pattern(PlayerLedPattern::Solid(PlayerLedMask::from_bits_retain(
+            led_mask,
+        )))
         .await
     }
 
@@ -889,9 +886,9 @@ impl Controller {
                 let right = FactoryStickCalibration::parse(&secondary.data)?.map(Into::into);
                 Ok(FactoryStickCalibrations { left, right })
             }
-            DeviceKind::Unknown | _ => {
-                Err(Joy2Error::UnsupportedCapability("factory_stick_calibration"))
-            }
+            DeviceKind::Unknown | _ => Err(Joy2Error::UnsupportedCapability(
+                "factory_stick_calibration",
+            )),
         }
     }
 
@@ -1151,9 +1148,9 @@ async fn run_controller_actor(
         let mut manual_stop = false;
 
         loop {
-            let next_sleep = pipeline
-                .next_deadline_us()
-                .map(|deadline_us| tokio::time::sleep_until(start + Duration::from_micros(deadline_us)));
+            let next_sleep = pipeline.next_deadline_us().map(|deadline_us| {
+                tokio::time::sleep_until(start + Duration::from_micros(deadline_us))
+            });
             tokio::pin!(next_sleep);
             let next_haptic_sleep = next_haptic_at.map(tokio::time::sleep_until);
             tokio::pin!(next_haptic_sleep);
@@ -1590,7 +1587,8 @@ async fn run_controller_actor(
                     let init_res = async {
                         let profile = new_conn.discover_gatt().await?;
                         new_conn.subscribe(input_uuid).await?;
-                        let has_resp = if let Some(ch) = profile.find_characteristic(COMMAND_RESPONSE)
+                        let has_resp = if let Some(ch) =
+                            profile.find_characteristic(COMMAND_RESPONSE)
                             && (ch.properties.contains(CharProperties::NOTIFY)
                                 || ch.properties.contains(CharProperties::INDICATE))
                         {
@@ -1643,16 +1641,13 @@ async fn run_controller_actor(
                             notif_stream = new_stream;
                             if let Some(pat) = led_pattern {
                                 led_blink_on = true;
-                                let frame =
-                                    build_set_player_leds(led_mask_for(pat, led_blink_on));
+                                let frame = build_set_player_leds(led_mask_for(pat, led_blink_on));
                                 let _ = conn
                                     .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
                                     .await;
-                                next_led_at = next_led_interval(
-                                    led_pattern,
-                                    config.keepalive_led_interval,
-                                )
-                                .map(|d| Instant::now() + d);
+                                next_led_at =
+                                    next_led_interval(led_pattern, config.keepalive_led_interval)
+                                        .map(|d| Instant::now() + d);
                             }
                             transition_state(
                                 &mut conn_state,
@@ -1795,10 +1790,7 @@ mod tests {
         assert_eq!(
             both.feature_mask,
             Some(
-                FeatureMask::BUTTONS
-                    | FeatureMask::STICKS
-                    | FeatureMask::IMU
-                    | FeatureMask::MOUSE
+                FeatureMask::BUTTONS | FeatureMask::STICKS | FeatureMask::IMU | FeatureMask::MOUSE
             )
         );
 

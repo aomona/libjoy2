@@ -48,8 +48,7 @@ impl SpiFlashResponse {
             });
         }
 
-        let requested_len =
-            u32::from_le_bytes([packet[8], packet[9], packet[10], packet[11]]);
+        let requested_len = u32::from_le_bytes([packet[8], packet[9], packet[10], packet[11]]);
         let address = u32::from_le_bytes([packet[12], packet[13], packet[14], packet[15]]);
         let payload = &packet[SPI_RESPONSE_HEADER_LEN..];
         let take_len = (requested_len as usize).min(payload.len());

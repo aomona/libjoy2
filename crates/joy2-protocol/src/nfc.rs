@@ -246,8 +246,7 @@ impl Ntag215Image {
     /// Returns the unencrypted 8-byte amiibo character/model identifier (`0x54..=0x5B`), if non-blank.
     #[must_use]
     pub fn amiibo_model_id(&self) -> Option<AmiiboId> {
-        let raw: [u8; 8] = self.data
-            [NTAG215_AMIIBO_MODEL_OFFSET..NTAG215_AMIIBO_MODEL_OFFSET + 8]
+        let raw: [u8; 8] = self.data[NTAG215_AMIIBO_MODEL_OFFSET..NTAG215_AMIIBO_MODEL_OFFSET + 8]
             .try_into()
             .ok()?;
         if raw.iter().all(|&b| b == 0x00) || raw.iter().all(|&b| b == 0xFF) {
@@ -674,6 +673,9 @@ mod tests {
                 actual: 539
             })
         );
-        assert_eq!(NfcUid::from_slice(&[1, 2, 3]), Err(NfcError::InvalidUidLength(3)));
+        assert_eq!(
+            NfcUid::from_slice(&[1, 2, 3]),
+            Err(NfcError::InvalidUidLength(3))
+        );
     }
 }

@@ -153,7 +153,9 @@ fn procon2_fixture_covers_20_captured_buttons_and_both_sticks() {
 
 #[test]
 fn procon2_sensors_fixture_decodes_motion_blocks_and_delta_ms() {
-    let entries = load_fixture(include_str!("../../../fixtures/procon2_sensors_sample.jsonl"));
+    let entries = load_fixture(include_str!(
+        "../../../fixtures/procon2_sensors_sample.jsonl"
+    ));
     assert!(!entries.is_empty());
 
     let mut pre_active_count = 0usize;
@@ -179,8 +181,8 @@ fn procon2_sensors_fixture_decodes_motion_blocks_and_delta_ms() {
             active_count += 1;
 
             let a0 = motion.samples[0].accel;
-            let mag = ((a0[0] as f64).powi(2) + (a0[1] as f64).powi(2) + (a0[2] as f64).powi(2))
-                .sqrt();
+            let mag =
+                ((a0[0] as f64).powi(2) + (a0[1] as f64).powi(2) + (a0[2] as f64).powi(2)).sqrt();
             accel_mags.push(mag);
 
             if let Some(pts) = prev_ts {

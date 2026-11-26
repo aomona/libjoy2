@@ -405,20 +405,36 @@ mod tests {
 
         // 5ms bounce ignored
         assert!(engine.update(0, Buttons::B, Buttons::empty()).is_empty());
-        assert!(engine.update(5_000, Buttons::empty(), Buttons::empty()).is_empty());
+        assert!(
+            engine
+                .update(5_000, Buttons::empty(), Buttons::empty())
+                .is_empty()
+        );
 
         // Stable press (25ms -> settles at 20ms after 25ms = 45ms)
-        assert!(engine.update(25_000, Buttons::B, Buttons::empty()).is_empty());
+        assert!(
+            engine
+                .update(25_000, Buttons::B, Buttons::empty())
+                .is_empty()
+        );
         let settled = engine.tick(45_000, Buttons::B);
         assert_eq!(settled[0].gesture, ButtonGestureKind::Pressed);
 
         // Release at 80ms -> settles at 100ms
-        assert!(engine.update(80_000, Buttons::empty(), Buttons::empty()).is_empty());
+        assert!(
+            engine
+                .update(80_000, Buttons::empty(), Buttons::empty())
+                .is_empty()
+        );
         let rel1 = engine.tick(100_000, Buttons::empty());
         assert_eq!(rel1[0].gesture, ButtonGestureKind::Released);
 
         // Second tap within 250ms window -> DoubleTapped
-        assert!(engine.update(180_000, Buttons::B, Buttons::empty()).is_empty());
+        assert!(
+            engine
+                .update(180_000, Buttons::B, Buttons::empty())
+                .is_empty()
+        );
         let tap2 = engine.tick(200_000, Buttons::B);
         assert_eq!(
             tap2.iter().map(|e| e.gesture).collect::<Vec<_>>(),

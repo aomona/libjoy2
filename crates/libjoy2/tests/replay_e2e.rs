@@ -102,7 +102,10 @@ async fn mid_press_disconnect_emits_failsafe_release_and_resets_snapshot() {
         trigger: Button::DpadUp,
         mode: ChordMode::DelayedOnRelease,
     });
-    let (controller, mut rx) = manager.connect_with_events(&devices[0].id, cfg).await.unwrap();
+    let (controller, mut rx) = manager
+        .connect_with_events(&devices[0].id, cfg)
+        .await
+        .unwrap();
 
     let mut saw_failsafe = false;
     let mut released_zl = false;
@@ -263,7 +266,10 @@ async fn joycon2_mouse_slider_and_disconnect_surface_failsafe() {
         slider_step_units: 25.0,
         ..Default::default()
     });
-    let (controller, mut rx) = manager.connect_with_events(&devices[0].id, cfg).await.unwrap();
+    let (controller, mut rx) = manager
+        .connect_with_events(&devices[0].id, cfg)
+        .await
+        .unwrap();
 
     let mut surface_events = Vec::new();
     let mut mouse_moves = 0usize;
@@ -344,7 +350,11 @@ async fn replays_real_jc2l_and_jc2r_mouse_fixtures_end_to_end() {
             .unwrap();
 
         let writes = transport.recorded_writes();
-        assert_eq!(writes.len(), 2, "{id}: expected 2 feature activation writes");
+        assert_eq!(
+            writes.len(),
+            2,
+            "{id}: expected 2 feature activation writes"
+        );
         assert_eq!(writes[0].characteristic, COMMAND_WRITE);
         assert_eq!(writes[1].characteristic, COMMAND_WRITE);
 
@@ -425,9 +435,8 @@ async fn reads_spi_flash_factory_info_and_applies_stick_calibration() {
     )];
 
     // Anonymized JC2(L) 0x13000 block (serial = HBW00000000001) + real stick cal a6f784fef44b88044c.
-    let info_page = decode_hex(
-        "0100484257303030303030303030303100007e056720010802323232aaaaaa9be1e6323232",
-    );
+    let info_page =
+        decode_hex("0100484257303030303030303030303100007e056720010802323232aaaaaa9be1e6323232");
     let stick_cal_page = decode_hex("a6f784fef44b88044c");
 
     let transport = ReplayTransport::from_records("jc2l-spi-e2e", records).with_spi_flash_pages([
@@ -488,9 +497,8 @@ async fn haptic_pattern_led_blink_profile_and_sleep_disconnect_work_end_to_end()
         None,
     )];
 
-    let info_page = decode_hex(
-        "0100484257303030303030303030303100007e056720010802323232aaaaaa9be1e6323232",
-    );
+    let info_page =
+        decode_hex("0100484257303030303030303030303100007e056720010802323232aaaaaa9be1e6323232");
     let stick_cal_page = decode_hex("a6f784fef44b88044c");
 
     let transport = ReplayTransport::from_records("jc2l-phase2-e2e", records)
@@ -558,7 +566,9 @@ async fn haptic_pattern_led_blink_profile_and_sleep_disconnect_work_end_to_end()
         .recorded_writes()
         .iter()
         .filter(|w| {
-            w.characteristic == COMMAND_WRITE && w.data.starts_with(&[0x09, 0x91]) && w.data.len() >= 9
+            w.characteristic == COMMAND_WRITE
+                && w.data.starts_with(&[0x09, 0x91])
+                && w.data.len() >= 9
         })
         .map(|w| w.data[8])
         .collect();

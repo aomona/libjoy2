@@ -31,8 +31,8 @@ pub use audio::{
 pub use capture::{CaptureDirection, CaptureRecord};
 pub use command::{
     FeatureMask, HapticPreset, PlayerLedMask, VendorResponseFrame, build_activate_features,
-    build_play_haptic_preset, build_set_feature_mask, build_set_player_leds,
-    build_spi_flash_read, build_vendor_91_command,
+    build_play_haptic_preset, build_set_feature_mask, build_set_player_leds, build_spi_flash_read,
+    build_vendor_91_command,
 };
 pub use device::{Button, Buttons, Capabilities, DeviceKind, Orientation, StickRaw, StickSide};
 #[cfg(feature = "nfc")]
@@ -42,10 +42,10 @@ pub use nfc::{
     Ntag215Image, encode_ndef_message, parse_ndef_message,
 };
 pub use report::{
-    CommonInputReport, DEFAULT_MOUSE_LIFT_THRESHOLD, DecodedInputReport, ImuRawBlock,
-    ImuSampleRaw, MOTION_BLOCK_LEN, MOUSE_SURFACE_LIFTED, MotionBlockRaw, MouseRaw, PowerInfo,
-    ProtocolError, SENSOR_FLAG_ACTIVE, decode_input_report, decode_joycon2_left,
-    decode_joycon2_right, decode_procon2, unpack_stick_12bit,
+    CommonInputReport, DEFAULT_MOUSE_LIFT_THRESHOLD, DecodedInputReport, ImuRawBlock, ImuSampleRaw,
+    MOTION_BLOCK_LEN, MOUSE_SURFACE_LIFTED, MotionBlockRaw, MouseRaw, PowerInfo, ProtocolError,
+    SENSOR_FLAG_ACTIVE, decode_input_report, decode_joycon2_left, decode_joycon2_right,
+    decode_procon2, unpack_stick_12bit,
 };
 pub use spi::{
     FactoryDeviceInfo, FactoryStickCalibration, RgbColor, SPI_ADDR_FACTORY_DEVICE_INFO,

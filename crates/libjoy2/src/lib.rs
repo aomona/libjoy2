@@ -20,20 +20,6 @@ pub use controller::{
 };
 pub use error::Joy2Error;
 pub use hub::{ControllerHub, HubEvent};
-#[cfg(feature = "nfc")]
-pub use joy2_protocol::nfc::{
-    AmiiboId, NTAG215_PAGE_COUNT, NTAG215_PAGE_SIZE, NTAG215_TOTAL_BYTES, NTAG215_USER_END_PAGE,
-    NTAG215_USER_START_PAGE, NdefRecord, NdefTnf, NfcError, NfcProcessorState, NfcUid,
-    Ntag215Image, encode_ndef_message, parse_ndef_message,
-};
-#[cfg(feature = "experimental-audio")]
-pub use joy2_protocol::audio::{
-    AudioCodec, AudioConfig, AudioOutputFrame, HEADSET_AUDIO_EXPECTED_LEN,
-    HEADSET_JACK_FRAME_START_BIT, HEADSET_OPUS_FRAME_DURATION_MS, HEADSET_OPUS_PACKET_BYTES,
-    HEADSET_OPUS_SAMPLE_RATE_HZ, HEADSET_OPUS_SILENCE_PACKET, HEADSET_OPUS_TOC_BYTE,
-    HeadsetAudioFrame, HeadsetJackState, HeadsetOpusAssembler, MIN_PROCON2_HEADSET_REPORT_LEN,
-    OpusMicPacket, decode_procon2_headset_report, encode_ogg_opus_mono_48khz,
-};
 pub use joy2_input::{
     self, Button, ButtonGestureEvent, ButtonGestureKind, Buttons, Capabilities, ChordEvent,
     ChordMode, ChordRule, DEFAULT_MOUSE_LIFT_THRESHOLD, DeadzoneConfig, DecodedInputReport,
@@ -44,6 +30,20 @@ pub use joy2_input::{
     MouseEvent, MouseRaw, MouseSliderAxis, MouseSliderEvent, MouseState, Orientation, PowerInfo,
     Quaternion, RgbColor, SpiFlashResponse, StickCalibration, StickNormalized, StickPolar,
     StickRaw, StickSide, StickState, Vec3,
+};
+#[cfg(feature = "experimental-audio")]
+pub use joy2_protocol::audio::{
+    AudioCodec, AudioConfig, AudioOutputFrame, HEADSET_AUDIO_EXPECTED_LEN,
+    HEADSET_JACK_FRAME_START_BIT, HEADSET_OPUS_FRAME_DURATION_MS, HEADSET_OPUS_PACKET_BYTES,
+    HEADSET_OPUS_SAMPLE_RATE_HZ, HEADSET_OPUS_SILENCE_PACKET, HEADSET_OPUS_TOC_BYTE,
+    HeadsetAudioFrame, HeadsetJackState, HeadsetOpusAssembler, MIN_PROCON2_HEADSET_REPORT_LEN,
+    OpusMicPacket, decode_procon2_headset_report, encode_ogg_opus_mono_48khz,
+};
+#[cfg(feature = "nfc")]
+pub use joy2_protocol::nfc::{
+    AmiiboId, NTAG215_PAGE_COUNT, NTAG215_PAGE_SIZE, NTAG215_TOTAL_BYTES, NTAG215_USER_END_PAGE,
+    NTAG215_USER_START_PAGE, NdefRecord, NdefTnf, NfcError, NfcProcessorState, NfcUid,
+    Ntag215Image, encode_ndef_message, parse_ndef_message,
 };
 pub use joy2_protocol::{
     self, FeatureMask, HapticPreset, PlayerLedMask, VendorResponseFrame, build_vendor_91_command,

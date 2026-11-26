@@ -1,12 +1,12 @@
-use joy2_protocol::{
-    HEADSET_AUDIO_EXPECTED_LEN, HEADSET_OPUS_PACKET_BYTES, HEADSET_OPUS_SILENCE_PACKET,
-    HEADSET_OPUS_TOC_BYTE,
-};
 use joy2_protocol::uuid::{
     COMMAND_RESPONSE, COMMAND_WRITE, INPUT_JOYCON2_L, INPUT_JOYCON2_R, INPUT_PROCON2,
     INPUT_PROCON2_HEADSET,
 };
 use joy2_protocol::{CaptureDirection, CaptureRecord, DeviceKind, build_vendor_91_command};
+use joy2_protocol::{
+    HEADSET_AUDIO_EXPECTED_LEN, HEADSET_OPUS_PACKET_BYTES, HEADSET_OPUS_SILENCE_PACKET,
+    HEADSET_OPUS_TOC_BYTE,
+};
 use libjoy2::transport::WriteMode;
 use libjoy2::transport::mock::ReplayTransport;
 use libjoy2::{
@@ -42,10 +42,12 @@ fn procon2_headset_packet(cnt: u8, jack_byte: u8, audio_payload: &[u8]) -> Vec<u
 #[tokio::test]
 async fn nfc_session_tracks_processor_state_rejects_jc2l_and_roundtrips_vendor_command() {
     // Joy-Con 2 (L) does not have NFC hardware.
-    let jc2l_transport =
-        ReplayTransport::from_jsonl("jc2l-no-nfc", include_str!("../../../fixtures/jc2l_sample.jsonl"))
-            .unwrap()
-            .with_keep_open(true);
+    let jc2l_transport = ReplayTransport::from_jsonl(
+        "jc2l-no-nfc",
+        include_str!("../../../fixtures/jc2l_sample.jsonl"),
+    )
+    .unwrap()
+    .with_keep_open(true);
     let mgr_l =
         Joy2Manager::with_transport(jc2l_transport).with_min_connect_cooldown(Duration::ZERO);
     let dev_l = mgr_l.scan(Duration::from_secs(1)).await.unwrap();
@@ -137,7 +139,10 @@ async fn nfc_session_tracks_processor_state_rejects_jc2l_and_roundtrips_vendor_c
         );
     });
 
-    let frame = nfc.send_raw_command(0x10, 0x01, &[0xAA, 0xBB]).await.unwrap();
+    let frame = nfc
+        .send_raw_command(0x10, 0x01, &[0xAA, 0xBB])
+        .await
+        .unwrap();
     assert_eq!(frame.cmd, 0x10);
     assert_eq!(frame.subcmd, 0x01);
     assert_eq!(frame.payload, vec![0xDE, 0xAD]);
@@ -161,9 +166,12 @@ async fn nfc_session_tracks_processor_state_rejects_jc2l_and_roundtrips_vendor_c
 #[tokio::test]
 async fn audio_session_rejects_joycon2_and_streams_procon2_headset_jack_and_mic_frames() {
     // Joy-Con 2 (R) has no 3.5mm audio jack.
-    let jc2r = ReplayTransport::from_jsonl("jc2r-no-audio", include_str!("../../../fixtures/jc2r_sample.jsonl"))
-        .unwrap()
-        .with_keep_open(true);
+    let jc2r = ReplayTransport::from_jsonl(
+        "jc2r-no-audio",
+        include_str!("../../../fixtures/jc2r_sample.jsonl"),
+    )
+    .unwrap()
+    .with_keep_open(true);
     let mgr_r = Joy2Manager::with_transport(jc2r).with_min_connect_cooldown(Duration::ZERO);
     let dev_r = mgr_r.scan(Duration::from_secs(1)).await.unwrap();
     let ctrl_r = mgr_r
@@ -322,9 +330,11 @@ async fn audio_session_rejects_joycon2_and_streams_procon2_headset_jack_and_mic_
         )
         .await
         .unwrap();
-    assert!(pro_transport.recorded_writes().iter().any(|w| {
-        w.characteristic == COMMAND_WRITE && w.data == vec![0xCA, 0xFE, 0xBA, 0xBE]
-    }));
+    assert!(
+        pro_transport.recorded_writes().iter().any(|w| {
+            w.characteristic == COMMAND_WRITE && w.data == vec![0xCA, 0xFE, 0xBA, 0xBE]
+        })
+    );
 
     controller.disconnect().await.unwrap();
 }
