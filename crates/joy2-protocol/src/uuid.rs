@@ -51,11 +51,20 @@ pub const RUMBLE_JOYCON2_L: Uuid = uuid!("289326cb-a471-485d-a8f4-240c14f18241")
 /// Output (HD Rumble 2 + command) characteristic for Joy-Con 2 (R).
 pub const OUTPUT_JOYCON2_R: Uuid = uuid!("65a724b3-f1e7-4a61-8078-a342376b27ff");
 
+/// Dedicated vibration output characteristic for Joy-Con 2 (R) (`WriteWithoutResponse`, `` `[コミュニティ知見・要実機検証]` ``).
+pub const RUMBLE_JOYCON2_R: Uuid = uuid!("fa19b0fb-cd1f-46a7-84a1-bbb09e00c149");
+
 /// Output (HD Rumble 2 + command) characteristic for Pro Controller 2.
 pub const OUTPUT_PROCON2: Uuid = uuid!("3dacbc7e-6955-40b5-8eaf-6f9809e8b379");
 
+/// Dedicated vibration output characteristic for Pro Controller 2 (`WriteWithoutResponse`, `` `[コミュニティ知見・要実機検証]` ``).
+pub const RUMBLE_PROCON2: Uuid = uuid!("cc483f51-9258-427d-a939-630c31f72b05");
+
 /// Output (HD Rumble 2 + command) characteristic for NSO GameCube Controller.
 pub const OUTPUT_GC: Uuid = uuid!("af95885e-44b3-4a24-9cf0-483cc129469a");
+
+/// Dedicated vibration output characteristic for NSO GameCube Controller (`WriteWithoutResponse`, `` `[コミュニティ知見・要実機検証]` ``).
+pub const RUMBLE_GC: Uuid = uuid!("3f8fb670-ab25-45bf-b540-38c72834d064");
 
 /// Returns all known Switch 2 input notification characteristic UUIDs.
 #[must_use]
@@ -111,6 +120,19 @@ pub const fn output_uuid_for(kind: DeviceKind) -> Option<Uuid> {
     }
 }
 
+/// Returns the dedicated HD Rumble 2 output characteristic UUID (`0x0012`) for `kind`, if any.
+///
+/// `` `[コミュニティ知見・要実機検証]` ``
+#[must_use]
+pub const fn rumble_uuid_for(kind: DeviceKind) -> Option<Uuid> {
+    match kind {
+        DeviceKind::JoyCon2Left => Some(RUMBLE_JOYCON2_L),
+        DeviceKind::JoyCon2Right => Some(RUMBLE_JOYCON2_R),
+        DeviceKind::ProController2 => Some(RUMBLE_PROCON2),
+        DeviceKind::Unknown => None,
+    }
+}
+
 /// Infers the [`DeviceKind`] from discovered GATT characteristic UUIDs.
 ///
 /// Prioritizes device-specific input characteristics over output characteristics,
@@ -125,9 +147,9 @@ pub fn infer_kind_from_characteristics(uuids: &[Uuid]) -> DeviceKind {
         DeviceKind::ProController2
     } else if uuids.contains(&OUTPUT_JOYCON2_L) || uuids.contains(&RUMBLE_JOYCON2_L) {
         DeviceKind::JoyCon2Left
-    } else if uuids.contains(&OUTPUT_JOYCON2_R) {
+    } else if uuids.contains(&OUTPUT_JOYCON2_R) || uuids.contains(&RUMBLE_JOYCON2_R) {
         DeviceKind::JoyCon2Right
-    } else if uuids.contains(&OUTPUT_PROCON2) {
+    } else if uuids.contains(&OUTPUT_PROCON2) || uuids.contains(&RUMBLE_PROCON2) {
         DeviceKind::ProController2
     } else {
         DeviceKind::Unknown
@@ -151,6 +173,14 @@ mod tests {
         assert_eq!(
             infer_kind_from_characteristics(&[RUMBLE_JOYCON2_L]),
             DeviceKind::JoyCon2Left
+        );
+        assert_eq!(
+            infer_kind_from_characteristics(&[RUMBLE_JOYCON2_R]),
+            DeviceKind::JoyCon2Right
+        );
+        assert_eq!(
+            infer_kind_from_characteristics(&[RUMBLE_PROCON2]),
+            DeviceKind::ProController2
         );
         assert_eq!(
             infer_kind_from_characteristics(&[INPUT_COMMON, INPUT_JOYCON2_R, OUTPUT_JOYCON2_R]),
@@ -188,6 +218,19 @@ mod tests {
             output_uuid_for(DeviceKind::ProController2),
             Some(OUTPUT_PROCON2)
         );
+        assert_eq!(
+            rumble_uuid_for(DeviceKind::JoyCon2Left),
+            Some(RUMBLE_JOYCON2_L)
+        );
+        assert_eq!(
+            rumble_uuid_for(DeviceKind::JoyCon2Right),
+            Some(RUMBLE_JOYCON2_R)
+        );
+        assert_eq!(
+            rumble_uuid_for(DeviceKind::ProController2),
+            Some(RUMBLE_PROCON2)
+        );
+        assert_eq!(rumble_uuid_for(DeviceKind::Unknown), None);
         assert!(is_known_input_uuid(INPUT_COMMON));
         assert!(is_known_input_uuid(INPUT_PROCON2));
         assert!(is_known_input_uuid(INPUT_PROCON2_HEADSET));

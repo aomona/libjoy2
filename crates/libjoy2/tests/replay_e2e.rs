@@ -511,11 +511,13 @@ async fn haptic_pattern_led_blink_profile_and_sleep_disconnect_work_end_to_end()
         Joy2Manager::with_transport(transport.clone()).with_min_connect_cooldown(Duration::ZERO);
     let devices = manager.scan(Duration::from_secs(1)).await.unwrap();
 
-    let cfg = ControllerConfig::default().with_haptic_safety(HapticSafetyConfig {
-        max_pulses: 4,
-        min_pulse_interval: Duration::from_millis(20),
-        max_sequence_duration: Duration::from_secs(1),
-    });
+    let cfg = ControllerConfig::default()
+        .with_command_write_pacing(Duration::ZERO)
+        .with_haptic_safety(HapticSafetyConfig {
+            max_pulses: 4,
+            min_pulse_interval: Duration::from_millis(20),
+            max_sequence_duration: Duration::from_secs(1),
+        });
     let controller = manager.connect(&devices[0].id, cfg).await.unwrap();
 
     // DoubleTap schedules two Connect (0x03) preset writes separated by 30ms.
@@ -611,4 +613,39 @@ async fn haptic_pattern_led_blink_profile_and_sleep_disconnect_work_end_to_end()
         transport.recorded_writes().last().unwrap().data,
         joy2_protocol::build_set_player_leds(0x00)
     );
+}
+
+#[tokio::test]
+async fn command_write_pacing_spaces_back_to_back_writes() {
+    let jsonl = include_str!("../../../fixtures/jc2l_sample.jsonl");
+    let transport = ReplayTransport::from_jsonl("jc2l-pace", jsonl)
+        .unwrap()
+        .with_keep_open(true);
+    let manager =
+        Joy2Manager::with_transport(transport.clone()).with_min_connect_cooldown(Duration::ZERO);
+    let devices = manager.scan(Duration::from_secs(1)).await.unwrap();
+
+    let cfg = ControllerConfig::default().with_command_write_pacing(Duration::from_millis(50));
+    let controller = manager.connect(&devices[0].id, cfg).await.unwrap();
+
+    let t0 = std::time::Instant::now();
+    controller.set_player_leds(0x03).await.unwrap();
+    controller
+        .play_haptic_pattern(HapticPattern::click())
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(40),
+        "expected >= 40ms pacing gap between back-to-back COMMAND_WRITE calls, got {elapsed:?}"
+    );
+
+    let writes = transport.recorded_writes();
+    assert!(
+        writes
+            .iter()
+            .any(|w| w.data == joy2_protocol::build_set_player_leds(0x03))
+    );
+    assert!(writes.iter().any(|w| w.data.starts_with(&[0x0A, 0x91])));
+    controller.disconnect().await.unwrap();
 }

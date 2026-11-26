@@ -45,8 +45,10 @@ pub use joy2_protocol::nfc::{
     NTAG215_USER_START_PAGE, NdefRecord, NdefTnf, NfcError, NfcProcessorState, NfcUid,
     Ntag215Image, encode_ndef_message, parse_ndef_message,
 };
+pub use joy2_protocol::rumble::*;
 pub use joy2_protocol::{
-    self, FeatureMask, HapticPreset, PlayerLedMask, VendorResponseFrame, build_vendor_91_command,
+    self, FeatureMask, HapticPreset, PlayerLedMask, VendorResponseFrame, build_enable_hd_rumble,
+    build_vendor_91_command,
 };
 pub use manager::Joy2Manager;
 #[cfg(feature = "nfc")]

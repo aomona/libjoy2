@@ -19,17 +19,18 @@ use joy2_input::{
 use joy2_protocol::NfcProcessorState;
 #[cfg(feature = "experimental-audio")]
 use joy2_protocol::uuid::INPUT_PROCON2_HEADSET;
-use joy2_protocol::uuid::{COMMAND_RESPONSE, COMMAND_WRITE, output_uuid_for};
+use joy2_protocol::uuid::{COMMAND_RESPONSE, COMMAND_WRITE, output_uuid_for, rumble_uuid_for};
 #[cfg(feature = "experimental-audio")]
 use joy2_protocol::{
     AudioConfig, HeadsetJackState, HeadsetOpusAssembler, decode_procon2_headset_report,
 };
 use joy2_protocol::{
-    Capabilities, DecodedInputReport, DeviceKind, FeatureMask, HapticPreset, PlayerLedMask,
-    PowerInfo, SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL,
-    SPI_ADDR_SECONDARY_STICK_CAL, SPI_LEN_FACTORY_DEVICE_INFO, SPI_LEN_STICK_CAL_READ,
-    VendorResponseFrame, build_activate_features, build_play_haptic_preset, build_set_feature_mask,
-    build_set_player_leds, build_spi_flash_read, build_vendor_91_command, decode_input_report,
+    Capabilities, DecodedInputReport, DeviceKind, FeatureMask, HD_RUMBLE2_BLE_PACKET_LEN,
+    HapticPreset, PlayerLedMask, PowerInfo, SPI_ADDR_FACTORY_DEVICE_INFO,
+    SPI_ADDR_PRIMARY_STICK_CAL, SPI_ADDR_SECONDARY_STICK_CAL, SPI_LEN_FACTORY_DEVICE_INFO,
+    SPI_LEN_STICK_CAL_READ, VendorResponseFrame, build_activate_features, build_enable_hd_rumble,
+    build_play_haptic_preset, build_set_feature_mask, build_set_player_leds, build_spi_flash_read,
+    build_vendor_91_command, decode_input_report,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -65,12 +66,12 @@ impl HapticPattern {
         Self::Single(HapticPreset::Connect)
     }
 
-    /// Double-tap confirmation pattern (`80 ms` gap).
+    /// Double-tap confirmation pattern (`140 ms` gap so pulse #2 clears preset `0x03` playback).
     #[must_use]
     pub const fn double_tap() -> Self {
         Self::DoubleTap {
             preset: HapticPreset::Connect,
-            gap: Duration::from_millis(80),
+            gap: Duration::from_millis(140),
         }
     }
 
@@ -264,6 +265,10 @@ impl ReconnectPolicy {
     }
 }
 
+const fn default_command_write_pacing() -> Duration {
+    Duration::from_millis(50)
+}
+
 /// Configuration for connecting and driving a [`Controller`].
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -280,6 +285,11 @@ pub struct ControllerConfig {
     pub haptic_safety: HapticSafetyConfig,
     /// Optional periodic refresh interval for non-blinking active player LEDs (minimum `1 s`).
     pub keepalive_led_interval: Option<Duration>,
+    /// Minimum spacing enforced between consecutive `WriteWithoutResponse` frames on
+    /// `COMMAND_WRITE` (`649d4ac9-...`, default `50 ms`). Prevents back-to-back writes (e.g.
+    /// LED + haptic + SPI) from colliding inside the same OS BLE connection interval.
+    #[cfg_attr(feature = "serde", serde(default = "default_command_write_pacing"))]
+    pub command_write_pacing: Duration,
 }
 
 impl Default for ControllerConfig {
@@ -293,6 +303,7 @@ impl Default for ControllerConfig {
             feature_activation_delay: Duration::from_millis(500),
             haptic_safety: HapticSafetyConfig::default(),
             keepalive_led_interval: None,
+            command_write_pacing: default_command_write_pacing(),
         }
     }
 }
@@ -433,6 +444,12 @@ impl ControllerConfig {
     #[must_use]
     pub fn with_keepalive_led_interval(mut self, interval: Option<Duration>) -> Self {
         self.keepalive_led_interval = interval;
+        self
+    }
+
+    #[must_use]
+    pub fn with_command_write_pacing(mut self, pacing: Duration) -> Self {
+        self.command_write_pacing = pacing;
         self
     }
 }
@@ -805,6 +822,36 @@ impl Controller {
             .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))
     }
 
+    /// Sends the `0x0A 0x91 0x01 0x08` command enabling raw continuous HD Rumble 2 waveform streaming
+    /// (`` `[コミュニティ知見・要実機検証]` ``).
+    pub async fn enable_hd_rumble(&self) -> Result<(), Joy2Error> {
+        if !self.capabilities.has_haptics {
+            return Err(Joy2Error::UnsupportedCapability("haptics"));
+        }
+        self.send_raw_command(
+            COMMAND_WRITE,
+            build_enable_hd_rumble().to_vec(),
+            WriteMode::WithoutResponse,
+        )
+        .await
+    }
+
+    /// Writes a 42-byte raw HD Rumble 2 waveform packet directly to the controller's dedicated
+    /// `0x0012` rumble characteristic (`RUMBLE_*`), bypassing `COMMAND_WRITE` pacing
+    /// (`` `[コミュニティ知見・要実機検証]` ``).
+    pub async fn write_hd_rumble(
+        &self,
+        packet: [u8; HD_RUMBLE2_BLE_PACKET_LEN],
+    ) -> Result<(), Joy2Error> {
+        if !self.capabilities.has_haptics {
+            return Err(Joy2Error::UnsupportedCapability("haptics"));
+        }
+        let char_uuid =
+            rumble_uuid_for(self.kind).ok_or(Joy2Error::UnsupportedCapability("hd_rumble_uuid"))?;
+        self.send_raw_command(char_uuid, packet.to_vec(), WriteMode::WithoutResponse)
+            .await
+    }
+
     /// Sends a SPI flash read request (`0x02 0x91`) for `length` bytes starting at `address`
     /// without awaiting the asynchronous notification response.
     pub async fn request_spi_flash_read(&self, address: u32, length: u8) -> Result<(), Joy2Error> {
@@ -1124,6 +1171,7 @@ async fn run_controller_actor(
     let mut led_pattern: Option<PlayerLedPattern> = None;
     let mut led_blink_on = true;
     let mut next_led_at: Option<Instant> = None;
+    let mut last_cmd_write_at: Option<Instant> = None;
 
     let mut notif_stream = match conn.notifications().await {
         Ok(s) => s,
@@ -1280,7 +1328,14 @@ async fn run_controller_actor(
                 } => {
                     if let Some((preset, delay_after)) = haptic_queue.pop_front() {
                         let frame = build_play_haptic_preset(preset.sample_id());
-                        match conn.write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse).await {
+                        match write_command_paced(
+                            conn.as_mut(),
+                            &mut last_cmd_write_at,
+                            config.command_write_pacing,
+                            &frame,
+                        )
+                        .await
+                        {
                             Ok(()) => {
                                 next_haptic_at = (!haptic_queue.is_empty())
                                     .then(|| Instant::now() + delay_after);
@@ -1307,9 +1362,13 @@ async fn run_controller_actor(
                             led_blink_on = !led_blink_on;
                         }
                         let frame = build_set_player_leds(led_mask_for(pat, led_blink_on));
-                        if let Err(err) = conn
-                            .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
-                            .await
+                        if let Err(err) = write_command_paced(
+                            conn.as_mut(),
+                            &mut last_cmd_write_at,
+                            config.command_write_pacing,
+                            &frame,
+                        )
+                        .await
                         {
                             warn!(id = %id, "scheduled LED pattern write failed: {err}");
                         }
@@ -1326,13 +1385,26 @@ async fn run_controller_actor(
                     };
                     match cmd {
                         ActorCommand::Write { char_uuid, data, mode, reply } => {
-                            let res = conn.write(char_uuid, &data, mode).await;
+                            let res = if char_uuid == COMMAND_WRITE && mode == WriteMode::WithoutResponse {
+                                write_command_paced(
+                                    conn.as_mut(),
+                                    &mut last_cmd_write_at,
+                                    config.command_write_pacing,
+                                    &data,
+                                )
+                                .await
+                            } else {
+                                conn.write(char_uuid, &data, mode).await
+                            };
                             let _ = reply.send(res);
                         }
                         ActorCommand::SetFeatureMask { mask, delay, reply } => {
                             active_feature_mask = Some(mask);
                             let res =
                                 activate_feature_mask_on_conn(conn.as_mut(), mask, delay).await;
+                            if res.is_ok() {
+                                last_cmd_write_at = Some(Instant::now());
+                            }
                             let _ = reply.send(res);
                         }
                         ActorCommand::PlayHapticPattern { pattern, reply } => {
@@ -1341,9 +1413,13 @@ async fn run_controller_actor(
                             next_haptic_at = None;
                             if let Some((first, delay_after)) = queue.pop_front() {
                                 let frame = build_play_haptic_preset(first.sample_id());
-                                let res = conn
-                                    .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
-                                    .await;
+                                let res = write_command_paced(
+                                    conn.as_mut(),
+                                    &mut last_cmd_write_at,
+                                    config.command_write_pacing,
+                                    &frame,
+                                )
+                                .await;
                                 if res.is_ok() && !queue.is_empty() {
                                     haptic_queue = queue;
                                     next_haptic_at = Some(Instant::now() + delay_after);
@@ -1359,9 +1435,13 @@ async fn run_controller_actor(
                         }
                         ActorCommand::SetPlayerLedPattern { pattern, reply } => {
                             let frame = build_set_player_leds(led_mask_for(pattern, true));
-                            let res = conn
-                                .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
-                                .await;
+                            let res = write_command_paced(
+                                conn.as_mut(),
+                                &mut last_cmd_write_at,
+                                config.command_write_pacing,
+                                &frame,
+                            )
+                            .await;
                             if res.is_ok() {
                                 led_pattern = if matches!(pattern, PlayerLedPattern::Off) {
                                     None
@@ -1380,7 +1460,14 @@ async fn run_controller_actor(
                                 let _ = reply.send(Err(Joy2Error::UnsupportedCapability("command_response")));
                             } else {
                                 let frame = build_spi_flash_read(address, length);
-                                match conn.write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse).await {
+                                match write_command_paced(
+                                    conn.as_mut(),
+                                    &mut last_cmd_write_at,
+                                    config.command_write_pacing,
+                                    &frame,
+                                )
+                                .await
+                                {
                                     Ok(()) => pending_cmds.push_back(PendingCommandReply::Spi {
                                         address,
                                         reply,
@@ -1396,7 +1483,14 @@ async fn run_controller_actor(
                                 let _ = reply.send(Err(Joy2Error::UnsupportedCapability("command_response")));
                             } else {
                                 let frame = build_vendor_91_command(cmd, subcmd, &payload);
-                                match conn.write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse).await {
+                                match write_command_paced(
+                                    conn.as_mut(),
+                                    &mut last_cmd_write_at,
+                                    config.command_write_pacing,
+                                    &frame,
+                                )
+                                .await
+                                {
                                     Ok(()) => pending_cmds.push_back(PendingCommandReply::Vendor {
                                         cmd,
                                         subcmd,
@@ -1439,9 +1533,13 @@ async fn run_controller_actor(
                         ActorCommand::Disconnect { clear_outputs, reply } => {
                             if clear_outputs && kind.capabilities().player_led_count > 0 {
                                 let frame = build_set_player_leds(0x00);
-                                let _ = conn
-                                    .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
-                                    .await;
+                                let _ = write_command_paced(
+                                    conn.as_mut(),
+                                    &mut last_cmd_write_at,
+                                    config.command_write_pacing,
+                                    &frame,
+                                )
+                                .await;
                             }
                             disconnect_reply = Some(reply);
                             manual_stop = true;
@@ -1639,12 +1737,17 @@ async fn run_controller_actor(
                             let _ = has_headset;
                             conn = new_conn;
                             notif_stream = new_stream;
+                            last_cmd_write_at = None;
                             if let Some(pat) = led_pattern {
                                 led_blink_on = true;
                                 let frame = build_set_player_leds(led_mask_for(pat, led_blink_on));
-                                let _ = conn
-                                    .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
-                                    .await;
+                                let _ = write_command_paced(
+                                    conn.as_mut(),
+                                    &mut last_cmd_write_at,
+                                    config.command_write_pacing,
+                                    &frame,
+                                )
+                                .await;
                                 next_led_at =
                                     next_led_interval(led_pattern, config.keepalive_led_interval)
                                         .map(|d| Instant::now() + d);
@@ -1670,6 +1773,31 @@ async fn run_controller_actor(
             attempt += 1;
         }
     }
+}
+
+async fn write_command_paced(
+    conn: &mut dyn BleConnection,
+    last_write_at: &mut Option<Instant>,
+    min_pacing: Duration,
+    frame: &[u8],
+) -> Result<(), Joy2Error> {
+    if !min_pacing.is_zero()
+        && let Some(prev) = *last_write_at
+    {
+        let elapsed = Instant::now().saturating_duration_since(prev);
+        if let Some(remaining) = min_pacing.checked_sub(elapsed)
+            && !remaining.is_zero()
+        {
+            tokio::time::sleep(remaining).await;
+        }
+    }
+    let res = conn
+        .write(COMMAND_WRITE, frame, WriteMode::WithoutResponse)
+        .await;
+    if res.is_ok() {
+        *last_write_at = Some(Instant::now());
+    }
+    res
 }
 
 #[cfg(feature = "nfc")]

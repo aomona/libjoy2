@@ -51,10 +51,13 @@ Switch 2 コントローラーの BLE プロトコルは公式公開されてお
 | **Command Response** | `c765a961-d9d8-4d36-a20a-5315b111836a` | `Notify` **`[実機検証済み (全3機種)]`** | コマンド応答 / SPI Flash 読み出し応答 (`0x02 0x01 0x01 0x04`) |
 | **Large Command Write** | `4147423d-fdae-4df7-a4f7-d23e5df59f8d` | `WriteWithoutResponse` `[コミュニティ知見・GATT確認済み]` | 大容量コマンド / FW 更新チャネル |
 | **Joy-Con 2 (L) Output** | `ce49a830-dced-48ae-931e-c8cf88aadbea` | `WriteWithoutResponse` `[コミュニティ知見・GATT確認済み]` | HD 振動 2 ＋ コマンド送信 |
-| **Joy-Con 2 (L) Rumble** | `289326cb-a471-485d-a8f4-240c14f18241` | `WriteWithoutResponse` `[コミュニティ知見・GATT確認済み]` | HD 振動 2 専用出力 |
+| **Joy-Con 2 (L) Rumble** | `289326cb-a471-485d-a8f4-240c14f18241` | `WriteWithoutResponse` `[コミュニティ知見・GATT確認済み]` | HD 振動 2 専用出力 (`0x0012`) |
 | **Joy-Con 2 (R) Output** | `65a724b3-f1e7-4a61-8078-a342376b27ff` | `WriteWithoutResponse` | HD 振動 2 ＋ コマンド送信（LED 等） |
+| **Joy-Con 2 (R) Rumble** | `fa19b0fb-cd1f-46a7-84a1-bbb09e00c149` | `WriteWithoutResponse` `[コミュニティ知見・要実機検証]` | HD 振動 2 専用出力 (`0x0012`) |
 | **Pro Controller 2 Output** | `3dacbc7e-6955-40b5-8eaf-6f9809e8b379` | `WriteWithoutResponse` | HD 振動 2 ＋ コマンド送信（LED 等） |
+| **Pro Controller 2 Rumble** | `cc483f51-9258-427d-a939-630c31f72b05` | `WriteWithoutResponse` `[コミュニティ知見・要実機検証]` | HD 振動 2 専用出力 (`0x0012`) |
 | **NSO GameCube Output** | `af95885e-44b3-4a24-9cf0-483cc129469a` | `WriteWithoutResponse` | HD 振動 2 ＋ コマンド送信 |
+| **NSO GameCube Rumble** | `3f8fb670-ab25-45bf-b540-38c72834d064` | `WriteWithoutResponse` `[コミュニティ知見・要実機検証]` | Motor 出力 (`0x0012`) |
 
 > ※ 初版リファレンスで Output UUID が 1 機種分ずれていたため修正し、`infer_kind_from_characteristics()` では `INPUT_*` UUID を最優先で判定するよう統一した。
 
@@ -256,14 +259,34 @@ FW 2.0.0+ の Pro Controller 2 実機採取 (`491` パケット: マイク無し
 
 ### 5.3 Output Report 構造（HD 振動 2 連続波形）`[コミュニティ知見・要実機検証]`
 
-機種別の Output Characteristic へ送信する基本レイアウト（想定）：
+#### 5.3.1 事前有効化コマンド (`0x0A 0x91 0x01 0x08`)
+
+`COMMAND_WRITE` (`649d4ac9-...`) へ 28 bytes の有効化コマンドを送信することで、専用 Rumble Characteristic からの連続波形再生を有効化する報告がある（`SDL_hidapi_switch2.c` / `joycon2cpp`）：
+
+```text
+0A 91 01 08 00 14 00 00 01 FF FF FF FF FF FF FF FF 35 00 46 00 00 00 00 00 00 00 00
+```
+
+#### 5.3.2 42-byte BLE HD 振動 2 パケット構造
+
+`RUMBLE_JOYCON2_L` (`289326cb-...`) / `RUMBLE_JOYCON2_R` (`fa19b0fb-...`) / `RUMBLE_PROCON2` (`cc483f51-...`)（GATT Handle `0x0012`、`WriteWithoutResponse`）へ送信する 42 bytes パケット構造（`NS2Rumble.c` / `switch2-pico` / `switch2_controller_research`）：
 
 | Byte Offset | Size | 内容 |
 |---|---|---|
-| `0x00` | 1 | Report ID（BLE 接続時は `0x00` 想定） |
-| `0x01` – `0x10` | 16 | HD 振動 2 パラメータ（パックド LRA 振動データ） |
-| `0x11` – `0x18` | 8 | コマンドヘッダ（プレイヤー LED、電源状態、SPI Flash 等サブコマンド） |
-| `0x19`+ | 可変 | コマンドペイロード |
+| `0x00` | 1 | Report / Connection Flag（BLE 接続時は `0x00`） |
+| `0x01` – `0x10` | 16 | Primary（Joy-Con L/R 単体、または ProCon 2 Left LRA）ブロック |
+| `0x11` – `0x20` | 16 | Secondary（ProCon 2 Right LRA 用ブロック、Joy-Con 単体は `0x00` 埋め） |
+| `0x21` – `0x29` | 9 | 予約（`0x00` 埋め） |
+
+各 16-byte LRA ブロックの構造：
+- Byte `+0`: `[opcode | (seq & 0x0F)]`（鳴動時は `0x50 | seq`、無音・停止時は `0x10 | seq`）
+- Bytes `+1..=5`（5 bytes = 40-bit Little-Endian、`+6..=10` / `+11..=15` は連続スロットまたは `0x00`）:
+  - Bits `0..=9` (10-bit): Low Band Frequency code (`1 + 96 * log2(hz / 10)` 目安、`40..=1252 Hz`)
+  - Bits `10..=19` (10-bit): Low Band Amplitude (`0..=1023`、安全上限 `450`)
+  - Bits `20..=29` (10-bit): High Band Frequency code
+  - Bits `30..=39` (10-bit): High Band Amplitude
+
+なお `OUTPUT_*` (`0x0016`) チャネルを使用する場合は、Offset `0x11..`（ProCon 2 では `0x21..`）以降に `0x91` コマンドヘッダ＆ペイロードを連結可能とされる。
 
 ### 5.4 接続クールダウン仕様と緩和パラメータ
 

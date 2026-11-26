@@ -12,6 +12,7 @@ pub mod device;
 #[cfg(feature = "nfc")]
 pub mod nfc;
 pub mod report;
+pub mod rumble;
 pub mod spi;
 pub mod uuid;
 
@@ -31,8 +32,8 @@ pub use audio::{
 pub use capture::{CaptureDirection, CaptureRecord};
 pub use command::{
     FeatureMask, HapticPreset, PlayerLedMask, VendorResponseFrame, build_activate_features,
-    build_play_haptic_preset, build_set_feature_mask, build_set_player_leds, build_spi_flash_read,
-    build_vendor_91_command,
+    build_enable_hd_rumble, build_play_haptic_preset, build_set_feature_mask,
+    build_set_player_leds, build_spi_flash_read, build_vendor_91_command,
 };
 pub use device::{Button, Buttons, Capabilities, DeviceKind, Orientation, StickRaw, StickSide};
 #[cfg(feature = "nfc")]
@@ -46,6 +47,14 @@ pub use report::{
     MOTION_BLOCK_LEN, MOUSE_SURFACE_LIFTED, MotionBlockRaw, MouseRaw, PowerInfo, ProtocolError,
     SENSOR_FLAG_ACTIVE, decode_input_report, decode_joycon2_left, decode_joycon2_right,
     decode_procon2, unpack_stick_12bit,
+};
+pub use rumble::{
+    HD_RUMBLE2_BLE_PACKET_LEN, HD_RUMBLE2_DEFAULT_CODES_PER_OCTAVE, HD_RUMBLE2_FRAME_LEN,
+    HD_RUMBLE2_MAX_FREQ_HZ, HD_RUMBLE2_MAX_SAFE_AMP_CODE, HD_RUMBLE2_MIN_FREQ_HZ,
+    HD_RUMBLE2_OPCODE_ACTIVE, HD_RUMBLE2_OPCODE_STOP, HdRumble2Actuator, HdRumble2EncodeOptions,
+    HdRumble2Tone, amp_to_code, build_hd_rumble2_dual_packet, build_hd_rumble2_packet_for,
+    build_hd_rumble2_single_packet, build_hd_rumble2_stop_packet, encode_hd_rumble2_frame,
+    hz_to_freq_code, hz_to_freq_code_custom,
 };
 pub use spi::{
     FactoryDeviceInfo, FactoryStickCalibration, RgbColor, SPI_ADDR_FACTORY_DEVICE_INFO,
