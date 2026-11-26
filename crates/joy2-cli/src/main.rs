@@ -6,14 +6,14 @@ use joy2_protocol::uuid::{
 };
 use joy2_protocol::{
     CaptureDirection, CaptureRecord, CommonInputReport, DeviceKind, FeatureMask,
-    build_activate_features, build_set_feature_mask, decode_input_report,
+    build_activate_features, build_set_feature_mask, build_spi_flash_read, decode_input_report,
 };
 use libjoy2::transport::btleplug::BtleplugTransport;
 use libjoy2::{
     BleConnection, BleScanner, Button, Buttons, CharProperties, ChordMode, ChordRule,
     ConnectionState, ControllerConfig, ControllerEvent, DiscoveredDevice, GattProfile,
-    GestureConfig, InputEvent, Joy2Error, Joy2Manager, Orientation, ScanFilter, Transport,
-    WriteMode,
+    GestureConfig, InputEvent, Joy2Error, Joy2Manager, MouseAxisLock, MouseConfig, Orientation,
+    ScanFilter, Transport, WriteMode,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -73,9 +73,15 @@ enum Commands {
         /// Characteristic UUIDs to subscribe to (defaults to known Nintendo input characteristics)
         #[arg(long = "subscribe")]
         subscribe_uuids: Vec<Uuid>,
+        /// Subscribe to ALL NOTIFY/INDICATE characteristics across all services
+        #[arg(long)]
+        subscribe_all: bool,
         /// Optional hex feature mask (e.g. 0x04 for IMU, 0xFF for all) written via 649d4ac9-...
         #[arg(long)]
         enable_features: Option<String>,
+        /// Send `0x02 0x91` SPI flash read command(s) as `ADDR:LEN` hex pairs (e.g. `0x13000:0x40`)
+        #[arg(long = "spi-read")]
+        spi_reads: Vec<String>,
         /// Only print notifications when non-counter bytes change relative to previous packet
         #[arg(long)]
         diff_only: bool,
@@ -100,7 +106,78 @@ enum Commands {
         /// Enable automatic exponential-backoff reconnection if the connection drops
         #[arg(long)]
         auto_reconnect: bool,
+        /// Enable both IMU and optical mouse sensors (`FeatureMask::ALL`)
+        #[arg(long)]
+        sensors: bool,
+        /// Enable and display 6-axis IMU attitude and motion gestures
+        #[arg(long)]
+        imu: bool,
+        /// Enable and display Joy-Con 2 optical mouse tracking
+        #[arg(long)]
+        mouse: bool,
+        /// Enable 1D auto-dominant mouse slider mode (brush size / zoom testing)
+        #[arg(long)]
+        mouse_slider: bool,
+        /// Override feature enable hex bitmask (e.g. 0x04, 0x10, 0xFF)
+        #[arg(long)]
+        feature_mask: Option<String>,
+        /// Set 4-bit player LED mask (hex, e.g. 0x01..=0x0F) after connecting
+        #[arg(long)]
+        leds: Option<String>,
+        /// Trigger built-in HD Rumble 2 haptic preset ID (hex, e.g. 0x03) after connecting
+        #[arg(long)]
+        rumble_preset: Option<String>,
+        /// Minimum interval in milliseconds between printed [IMU] attitude lines
+        #[arg(long, default_value_t = 250)]
+        imu_interval_ms: u64,
     },
+}
+
+struct ProbeOptions {
+    id: Option<String>,
+    scan_timeout_secs: u64,
+    duration_secs: Option<u64>,
+    output_path: Option<PathBuf>,
+    subscribe_uuids: Vec<Uuid>,
+    subscribe_all: bool,
+    enable_features: Option<String>,
+    spi_reads: Vec<String>,
+    diff_only: bool,
+}
+
+struct ParsedProbeOptions {
+    duration_secs: Option<u64>,
+    output_path: Option<PathBuf>,
+    subscribe_uuids: Vec<Uuid>,
+    subscribe_all: bool,
+    feature_mask: Option<FeatureMask>,
+    spi_reads: Vec<(u32, u8)>,
+    diff_only: bool,
+}
+
+struct MonitorOptions {
+    id: Option<String>,
+    scan_timeout_secs: u64,
+    orientation: Orientation,
+    show_sticks: bool,
+    enable_double_tap: bool,
+    auto_reconnect: bool,
+    sensors: bool,
+    imu: bool,
+    mouse: bool,
+    mouse_slider: bool,
+    feature_mask: Option<String>,
+    leds: Option<String>,
+    rumble_preset: Option<String>,
+    imu_interval_ms: u64,
+}
+
+struct MonitorDisplay {
+    show_sticks: bool,
+    show_mouse: bool,
+    show_imu: bool,
+    imu_interval: Duration,
+    last_imu_print: Option<Instant>,
 }
 
 #[tokio::main]
@@ -138,18 +215,22 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
             duration,
             output,
             subscribe_uuids,
+            subscribe_all,
             enable_features,
+            spi_reads,
             diff_only,
         } => {
-            cmd_probe(
+            cmd_probe(ProbeOptions {
                 id,
-                scan_timeout,
-                duration,
-                output,
+                scan_timeout_secs: scan_timeout,
+                duration_secs: duration,
+                output_path: output,
                 subscribe_uuids,
+                subscribe_all,
                 enable_features,
+                spi_reads,
                 diff_only,
-            )
+            })
             .await
         }
         Commands::Monitor {
@@ -159,15 +240,31 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
             show_sticks,
             enable_double_tap,
             auto_reconnect,
+            sensors,
+            imu,
+            mouse,
+            mouse_slider,
+            feature_mask,
+            leds,
+            rumble_preset,
+            imu_interval_ms,
         } => {
-            cmd_monitor(
+            cmd_monitor(MonitorOptions {
                 id,
-                scan_timeout,
-                orientation.into(),
+                scan_timeout_secs: scan_timeout,
+                orientation: orientation.into(),
                 show_sticks,
                 enable_double_tap,
                 auto_reconnect,
-            )
+                sensors,
+                imu,
+                mouse,
+                mouse_slider,
+                feature_mask,
+                leds,
+                rumble_preset,
+                imu_interval_ms,
+            })
             .await
         }
     }
@@ -205,36 +302,65 @@ async fn cmd_scan(timeout_secs: u64, all: bool) -> Result<(), Joy2Error> {
     Ok(())
 }
 
-async fn cmd_monitor(
-    id: Option<String>,
-    scan_timeout_secs: u64,
-    orientation: Orientation,
-    show_sticks: bool,
-    enable_double_tap: bool,
-    auto_reconnect: bool,
-) -> Result<(), Joy2Error> {
+async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
+    let parsed_mask = opts
+        .feature_mask
+        .as_deref()
+        .map(parse_hex_u8)
+        .transpose()
+        .map_err(Joy2Error::Transport)?
+        .map(FeatureMask::from_bits_retain);
+    let parsed_leds = opts
+        .leds
+        .as_deref()
+        .map(parse_hex_u8)
+        .transpose()
+        .map_err(Joy2Error::Transport)?;
+    let parsed_rumble = opts
+        .rumble_preset
+        .as_deref()
+        .map(parse_hex_u8)
+        .transpose()
+        .map_err(Joy2Error::Transport)?;
+
+    let show_imu = opts.sensors || opts.imu || opts.feature_mask.is_some();
+    let show_mouse =
+        opts.sensors || opts.mouse || opts.mouse_slider || opts.feature_mask.is_some();
+    let active_mask = parsed_mask.or_else(|| (show_imu || show_mouse).then_some(FeatureMask::ALL));
+
     let manager = Joy2Manager::new().await?;
     let filter = ScanFilter {
-        include_all_ble: id.is_some(),
+        include_all_ble: opts.id.is_some(),
         target_kinds: None,
     };
 
-    println!("Scanning for Switch 2 controller ({scan_timeout_secs}s)...");
+    println!("Scanning for Switch 2 controller ({}s)...", opts.scan_timeout_secs);
     let devices = manager
-        .scan_with_filter(filter, Duration::from_secs(scan_timeout_secs))
+        .scan_with_filter(filter, Duration::from_secs(opts.scan_timeout_secs))
         .await?;
 
-    let Some(target) = select_target_device(&devices, id.as_deref())? else {
+    let Some(target) = select_target_device(&devices, opts.id.as_deref())? else {
         return Ok(());
     };
 
     let mut cfg = ControllerConfig::default()
-        .with_orientation(orientation)
-        .with_auto_reconnect(auto_reconnect)
+        .with_orientation(opts.orientation)
+        .with_auto_reconnect(opts.auto_reconnect)
         .with_gesture_config(GestureConfig {
-            enable_double_tap,
+            enable_double_tap: opts.enable_double_tap,
             ..GestureConfig::default()
         });
+
+    if opts.mouse_slider {
+        cfg = cfg.with_mouse_config(MouseConfig {
+            axis_lock: MouseAxisLock::AutoDominant,
+            enable_slider: true,
+            ..MouseConfig::default()
+        });
+    }
+    if let Some(mask) = active_mask {
+        cfg = cfg.with_feature_mask(mask);
+    }
 
     // Sample left-hand device chords for all 3 models.
     cfg = cfg
@@ -273,8 +399,9 @@ async fn cmd_monitor(
     let (controller, mut events) = manager.connect_with_events(&target.id, cfg).await?;
     let caps = controller.capabilities();
     println!(
-        "Connected: {} | orientation={orientation:?} | sticks=({},{}) | leds={} | mouse={} | imu={} | nfc={}",
+        "Connected: {} | orientation={:?} | sticks=({},{}) | leds={} | mouse={} | imu={} | nfc={}",
         controller.kind(),
+        opts.orientation,
         caps.has_left_stick,
         caps.has_right_stick,
         caps.player_led_count,
@@ -282,8 +409,28 @@ async fn cmd_monitor(
         caps.has_imu,
         caps.has_nfc,
     );
+    if let Some(mask) = active_mask {
+        println!("Activated feature mask: {:#04x}", mask.bits());
+    }
+    if let Some(led_mask) = parsed_leds {
+        println!("Setting player LEDs (mask={led_mask:#04x})...");
+        controller.set_player_leds(led_mask).await?;
+    }
+    if let Some(sample_id) = parsed_rumble {
+        println!("Playing haptic preset (id={sample_id:#04x})...");
+        controller.play_haptic_preset(sample_id).await?;
+    }
+
     println!("Sample chords active: [1]=ZL+DpadUp [2]=ZL+DpadDown [3]=SL+L [4]=ZR+X [5]=GL+X");
     println!("Monitoring live events... (press Ctrl-C to disconnect)\n");
+
+    let mut display = MonitorDisplay {
+        show_sticks: opts.show_sticks,
+        show_mouse,
+        show_imu,
+        imu_interval: Duration::from_millis(opts.imu_interval_ms),
+        last_imu_print: None,
+    };
 
     loop {
         tokio::select! {
@@ -300,8 +447,8 @@ async fn cmd_monitor(
                                 to: ConnectionState::Disconnected,
                                 ..
                             }
-                        ) && !auto_reconnect;
-                        print_monitor_event(&ev, show_sticks);
+                        ) && !opts.auto_reconnect;
+                        print_monitor_event(&ev, &mut display);
                         if is_final {
                             break;
                         }
@@ -320,7 +467,7 @@ async fn cmd_monitor(
     Ok(())
 }
 
-fn print_monitor_event(ev: &ControllerEvent, show_sticks: bool) {
+fn print_monitor_event(ev: &ControllerEvent, display: &mut MonitorDisplay) {
     match ev {
         ControllerEvent::ConnectionStateChanged { from, to } => {
             println!("[STATE] {from:?} -> {to:?}");
@@ -352,14 +499,14 @@ fn print_monitor_event(ev: &ControllerEvent, show_sticks: bool) {
                 println!("[DIR8]  {side:?}: {previous:?} -> {current:?}");
             }
             InputEvent::StickDial { event, .. } => {
-                if event.notch_steps != 0 || show_sticks {
+                if event.notch_steps != 0 || display.show_sticks {
                     println!(
                         "[DIAL]  {:?}: notches={:+} delta={:+.3}rad",
                         event.stick, event.notch_steps, event.delta_rad
                     );
                 }
             }
-            InputEvent::StickMoved { side, state } if show_sticks => {
+            InputEvent::StickMoved { side, state } if display.show_sticks => {
                 println!(
                     "[STICK] {side:?}: norm=({:+.2},{:+.2}) mag={:.2} raw=({},{})",
                     state.normalized.x,
@@ -368,6 +515,46 @@ fn print_monitor_event(ev: &ControllerEvent, show_sticks: bool) {
                     state.raw.x,
                     state.raw.y
                 );
+            }
+            InputEvent::MouseSurfaceChanged { on_surface, .. } if display.show_mouse => {
+                println!("[SURF]  on_surface={on_surface}");
+            }
+            InputEvent::MouseMoved(m) if display.show_mouse => {
+                println!(
+                    "[MOUSE] dx={:+.1} dy={:+.1} raw=({:+},{:+}) surf={:#04x}",
+                    m.dx, m.dy, m.raw_dx, m.raw_dy, m.surface_quality
+                );
+            }
+            InputEvent::MouseSlider(s) if display.show_mouse => {
+                println!(
+                    "[SLIDER] {:?}: delta={:+.1} steps={:+}",
+                    s.axis, s.delta, s.steps
+                );
+            }
+            InputEvent::ImuUpdated(imu)
+                if display.show_imu
+                    && display
+                        .last_imu_print
+                        .is_none_or(|t| t.elapsed() >= display.imu_interval) =>
+            {
+                display.last_imu_print = Some(Instant::now());
+                println!(
+                    "[IMU]   dt={}ms rpy=({:+6.1},{:+6.1},{:+6.1})deg acc=({:+.2},{:+.2},{:+.2})g gyro=({:+6.1},{:+6.1},{:+6.1})dps tilt={:?}",
+                    imu.delta_ms,
+                    imu.euler.roll_deg,
+                    imu.euler.pitch_deg,
+                    imu.euler.yaw_deg,
+                    imu.accel_g.x,
+                    imu.accel_g.y,
+                    imu.accel_g.z,
+                    imu.gyro_dps.x,
+                    imu.gyro_dps.y,
+                    imu.gyro_dps.z,
+                    imu.tilt,
+                );
+            }
+            InputEvent::ImuGesture(g) if display.show_imu => {
+                println!("[IMU-G] {:?}", g.kind);
             }
             InputEvent::FailsafeReset {
                 released_buttons, ..
@@ -380,35 +567,34 @@ fn print_monitor_event(ev: &ControllerEvent, show_sticks: bool) {
     }
 }
 
-async fn cmd_probe(
-    id: Option<String>,
-    scan_timeout_secs: u64,
-    duration_secs: Option<u64>,
-    output_path: Option<PathBuf>,
-    subscribe_uuids: Vec<Uuid>,
-    enable_features: Option<String>,
-    diff_only: bool,
-) -> Result<(), Joy2Error> {
-    let feature_mask = enable_features
+async fn cmd_probe(opts: ProbeOptions) -> Result<(), Joy2Error> {
+    let feature_mask = opts
+        .enable_features
         .as_deref()
         .map(parse_hex_u8)
         .transpose()
         .map_err(Joy2Error::Transport)?
         .map(FeatureMask::from_bits_retain);
+    let spi_reads = opts
+        .spi_reads
+        .iter()
+        .map(|s| parse_spi_read_spec(s))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Joy2Error::Transport)?;
 
     let transport = BtleplugTransport::new();
     let mut scanner = transport.scanner().await?;
     let filter = ScanFilter {
-        include_all_ble: id.is_some(),
+        include_all_ble: opts.id.is_some(),
         target_kinds: None,
     };
 
-    println!("Scanning for target device ({scan_timeout_secs}s)...");
+    println!("Scanning for target device ({}s)...", opts.scan_timeout_secs);
     let devices = scanner
-        .discover(filter, Duration::from_secs(scan_timeout_secs))
+        .discover(filter, Duration::from_secs(opts.scan_timeout_secs))
         .await?;
 
-    let Some(target) = select_target_device(&devices, id.as_deref())? else {
+    let Some(target) = select_target_device(&devices, opts.id.as_deref())? else {
         return Ok(());
     };
 
@@ -424,16 +610,16 @@ async fn cmd_probe(
     );
 
     let mut conn = scanner.connect(&target.id).await?;
-    let probe_result = run_probe_session(
-        conn.as_mut(),
-        target,
-        duration_secs,
-        output_path,
-        &subscribe_uuids,
+    let parsed_opts = ParsedProbeOptions {
+        duration_secs: opts.duration_secs,
+        output_path: opts.output_path,
+        subscribe_uuids: opts.subscribe_uuids,
+        subscribe_all: opts.subscribe_all,
         feature_mask,
-        diff_only,
-    )
-    .await;
+        spi_reads,
+        diff_only: opts.diff_only,
+    };
+    let probe_result = run_probe_session(conn.as_mut(), target, parsed_opts).await;
 
     let _ = conn.disconnect().await;
     probe_result
@@ -442,11 +628,7 @@ async fn cmd_probe(
 async fn run_probe_session(
     conn: &mut dyn BleConnection,
     target: &DiscoveredDevice,
-    duration_secs: Option<u64>,
-    output_path: Option<PathBuf>,
-    explicit_subscribe: &[Uuid],
-    feature_mask: Option<FeatureMask>,
-    diff_only: bool,
+    opts: ParsedProbeOptions,
 ) -> Result<(), Joy2Error> {
     let profile = conn.discover_gatt().await?;
     let inferred = infer_kind_from_characteristics(&profile.characteristic_uuids());
@@ -459,7 +641,8 @@ async fn run_probe_session(
     println!("\n=== GATT Profile (inferred kind: {resolved_kind}) ===");
     print_gatt_profile(&profile, resolved_kind);
 
-    let targets = resolve_subscription_targets(&profile, explicit_subscribe)?;
+    let targets =
+        resolve_subscription_targets(&profile, &opts.subscribe_uuids, opts.subscribe_all)?;
     if targets.is_empty() {
         println!("\nNo NOTIFY/INDICATE characteristics found to subscribe.");
         return Ok(());
@@ -471,20 +654,38 @@ async fn run_probe_session(
         conn.subscribe(*uuid).await?;
     }
 
-    let mut writer = open_capture_writer(output_path.as_deref())?;
+    if let Some(path) = opts.output_path.as_deref()
+        && path.exists()
+    {
+        println!("Note: overwriting existing file {}", path.display());
+    }
+    let mut writer = open_capture_writer(opts.output_path.as_deref())?;
     let start = Instant::now();
     let mut notifications = conn.notifications().await?;
 
-    if let Some(mask) = feature_mask {
+    if let Some(mask) = opts.feature_mask {
         send_feature_enable(conn, &profile, resolved_kind, mask, start, writer.as_mut()).await?;
+    }
+    if !opts.spi_reads.is_empty() {
+        send_spi_reads(
+            conn,
+            &profile,
+            resolved_kind,
+            &opts.spi_reads,
+            start,
+            writer.as_mut(),
+        )
+        .await?;
     }
 
     println!(
         "\nListening for notifications{}... (press Ctrl-C to stop)\n",
-        if diff_only { " [diff-only]" } else { "" }
+        if opts.diff_only { " [diff-only]" } else { "" }
     );
 
-    let deadline = duration_secs.map(|s| tokio::time::sleep(Duration::from_secs(s)));
+    let deadline = opts
+        .duration_secs
+        .map(|s| tokio::time::sleep(Duration::from_secs(s)));
     tokio::pin!(deadline);
 
     let mut packet_count: u64 = 0;
@@ -529,9 +730,13 @@ async fn run_probe_session(
                     w.flush().map_err(|e| Joy2Error::Transport(e.to_string()))?;
                 }
 
+                let is_input = is_known_input_uuid(pkt.characteristic);
                 let prev = prev_by_char.get(&pkt.characteristic);
                 let changed_offsets = compute_diffs(prev.map(Vec::as_slice), &pkt.payload);
-                let should_print = !diff_only || prev.is_none() || !changed_offsets.is_empty();
+                let should_print = !is_input
+                    || !opts.diff_only
+                    || prev.is_none()
+                    || !changed_offsets.is_empty();
 
                 if should_print {
                     print_packet_line(
@@ -540,7 +745,7 @@ async fn run_probe_session(
                         resolved_kind,
                         &pkt.payload,
                         &changed_offsets,
-                        diff_only,
+                        opts.diff_only,
                     );
                 }
 
@@ -550,8 +755,43 @@ async fn run_probe_session(
     }
 
     println!("Captured {packet_count} notification packet(s).");
-    if let Some(path) = output_path {
+    if let Some(path) = opts.output_path {
         println!("Saved capture trace to {}", path.display());
+    }
+    Ok(())
+}
+
+async fn send_spi_reads(
+    conn: &mut dyn BleConnection,
+    profile: &GattProfile,
+    kind: DeviceKind,
+    reads: &[(u32, u8)],
+    start: Instant,
+    mut writer: Option<&mut BufWriter<File>>,
+) -> Result<(), Joy2Error> {
+    if profile.find_characteristic(COMMAND_WRITE).is_none() {
+        return Err(Joy2Error::HandshakeFailed(format!(
+            "command write characteristic {COMMAND_WRITE} not present on peripheral"
+        )));
+    }
+
+    for &(addr, len) in reads {
+        let frame = build_spi_flash_read(addr, len);
+        println!(
+            "Writing SpiFlashRead (addr={addr:#010x}, len={len:#04x}): {}",
+            hex::encode(frame)
+        );
+        conn.write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
+            .await?;
+        write_tx_record(
+            writer.as_deref_mut(),
+            start,
+            kind,
+            COMMAND_WRITE,
+            &frame,
+            &format!("spi flash read {addr:#010x} len={len:#04x}"),
+        )?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
     Ok(())
 }
@@ -698,6 +938,7 @@ fn select_target_device<'a>(
 fn resolve_subscription_targets(
     profile: &GattProfile,
     explicit: &[Uuid],
+    subscribe_all: bool,
 ) -> Result<Vec<Uuid>, Joy2Error> {
     if !explicit.is_empty() {
         for uuid in explicit {
@@ -711,6 +952,14 @@ fn resolve_subscription_targets(
     let is_subscribable = |props: CharProperties| {
         props.contains(CharProperties::NOTIFY) || props.contains(CharProperties::INDICATE)
     };
+
+    if subscribe_all {
+        return Ok(profile
+            .all_characteristics()
+            .filter(|c| is_subscribable(c.properties))
+            .map(|c| c.uuid)
+            .collect());
+    }
 
     let known: Vec<Uuid> = profile
         .all_characteristics()
@@ -849,6 +1098,15 @@ fn print_packet_line(
         .get(uuid_str.len().saturating_sub(8)..)
         .unwrap_or(&uuid_str);
 
+    if !is_known_input_uuid(char_uuid) {
+        println!(
+            "[+{elapsed_ms:>7}ms] ..{short_uuid} len={:>2} [RESP] hex={}",
+            payload.len(),
+            hex::encode(payload)
+        );
+        return;
+    }
+
     let parsed_summary = if let Ok(dec) = decode_input_report(char_uuid, kind, payload) {
         let btns: Vec<String> = dec.buttons.iter_buttons().map(|b| format!("{b:?}")).collect();
         let l_str = dec
@@ -857,8 +1115,22 @@ fn print_packet_line(
         let r_str = dec
             .right_stick
             .map_or_else(String::new, |s| format!(" R=({},{})", s.x, s.y));
+        let mouse_str = dec.mouse.map_or_else(String::new, |m| {
+            format!(
+                " mouse=({:+},{:+},surf={:#04x})",
+                m.dx, m.dy, m.surface_quality
+            )
+        });
+        let imu_str = dec.motion.map_or_else(String::new, |m| {
+            let a2 = m.latest_accel();
+            let g2 = m.latest_gyro();
+            format!(
+                " imu(dt={}ms a2=({},{},{}) g2=({},{},{}))",
+                m.delta_ms, a2[0], a2[1], a2[2], g2[0], g2[1], g2[2]
+            )
+        });
         format!(
-            "cnt={} bat={}/9 btn=[{}]{l_str}{r_str}",
+            "cnt={} bat={}/9 btn=[{}]{l_str}{r_str}{mouse_str}{imu_str}",
             dec.packet_counter,
             dec.power.battery_level,
             btns.join(",")
@@ -909,14 +1181,28 @@ fn print_packet_line(
     }
 }
 
-fn parse_hex_u8(raw: &str) -> Result<u8, String> {
+fn strip_hex_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
-    let stripped = trimmed
+    trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    u8::from_str_radix(stripped, 16)
-        .map_err(|e| format!("invalid hex byte `{raw}` for --enable-features: {e}"))
+        .unwrap_or(trimmed)
+}
+
+fn parse_hex_u8(raw: &str) -> Result<u8, String> {
+    u8::from_str_radix(strip_hex_prefix(raw), 16)
+        .map_err(|e| format!("invalid hex byte `{raw}`: {e}"))
+}
+
+fn parse_spi_read_spec(raw: &str) -> Result<(u32, u8), String> {
+    let (addr_str, len_str) = raw.split_once(':').ok_or_else(|| {
+        format!("invalid --spi-read `{raw}` (expected ADDR:LEN, e.g. 0x13000:0x40)")
+    })?;
+    let addr = u32::from_str_radix(strip_hex_prefix(addr_str), 16)
+        .map_err(|e| format!("invalid SPI address in `{raw}`: {e}"))?;
+    let len = u8::from_str_radix(strip_hex_prefix(len_str), 16)
+        .map_err(|e| format!("invalid SPI length in `{raw}`: {e}"))?;
+    Ok((addr, len))
 }
 
 fn print_no_device_hints(scanned_all: bool) {
@@ -934,5 +1220,19 @@ fn print_error_hints(err: &Joy2Error) {
         eprintln!(
             "Hint: Allow Bluetooth access for your terminal/app under System Settings > Privacy & Security > Bluetooth."
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hex_and_spi_read_specs() {
+        assert_eq!(parse_hex_u8("0x03").unwrap(), 0x03);
+        assert_eq!(parse_hex_u8("FF").unwrap(), 0xFF);
+        assert_eq!(parse_spi_read_spec("0x13000:0x40").unwrap(), (0x13000, 0x40));
+        assert_eq!(parse_spi_read_spec("130A8:18").unwrap(), (0x130A8, 0x18));
+        assert!(parse_spi_read_spec("13000").is_err());
     }
 }

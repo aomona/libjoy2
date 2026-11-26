@@ -12,12 +12,15 @@ pub use controller::{
 pub use error::Joy2Error;
 pub use joy2_input::{
     self, Button, ButtonGestureEvent, ButtonGestureKind, Buttons, Capabilities, ChordEvent,
-    ChordMode, ChordRule, DeadzoneConfig, DecodedInputReport, DeviceKind, DialConfig, DialEvent,
-    Direction4, Direction8, DirectionConfig, GestureConfig, InputEvent, InputPipeline,
-    InputPipelineConfig, InputSnapshot, Orientation, PowerInfo, StickCalibration, StickNormalized,
-    StickPolar, StickRaw, StickSide, StickState,
+    ChordMode, ChordRule, DEFAULT_MOUSE_LIFT_THRESHOLD, DeadzoneConfig, DecodedInputReport,
+    DeviceKind, DialConfig, DialEvent, Direction4, Direction8, DirectionConfig, EulerAngles,
+    GestureConfig, ImuConfig, ImuGestureEvent, ImuGestureKind, ImuSampleRaw, ImuState,
+    ImuTiltDirection, InputEvent, InputPipeline, InputPipelineConfig, InputSnapshot,
+    MotionBlockRaw, MouseAxisLock, MouseConfig, MouseEvent, MouseRaw, MouseSliderAxis,
+    MouseSliderEvent, MouseState, Orientation, PowerInfo, Quaternion, StickCalibration,
+    StickNormalized, StickPolar, StickRaw, StickSide, StickState, Vec3,
 };
-pub use joy2_protocol;
+pub use joy2_protocol::{self, FeatureMask, HapticPreset, PlayerLedMask};
 pub use manager::Joy2Manager;
 pub use transport::{
     BleConnection, BleScanner, CharProperties, CharacteristicInfo, DeviceId, DiscoveredDevice,

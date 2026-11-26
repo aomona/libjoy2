@@ -3,6 +3,8 @@
 use crate::chord::{ChordEngine, ChordEvent, ChordRule};
 use crate::failsafe::FailsafeTracker;
 use crate::gesture::{ButtonGestureEngine, ButtonGestureEvent, GestureConfig};
+use crate::imu::{ImuConfig, ImuGestureEvent, ImuProcessor, ImuState};
+use crate::mouse::{MouseConfig, MouseEvent, MouseProcessor, MouseSliderEvent, MouseState};
 use crate::stick::{
     DeadzoneConfig, DialConfig, DialEvent, Direction4, Direction8, DirectionConfig,
     StickCalibration, StickConfig, StickProcessor, StickState,
@@ -23,6 +25,8 @@ pub struct InputPipelineConfig {
     pub deadzone: DeadzoneConfig,
     pub direction: DirectionConfig,
     pub dial: DialConfig,
+    pub mouse: MouseConfig,
+    pub imu: ImuConfig,
     pub chord_rules: Vec<ChordRule>,
 }
 
@@ -37,6 +41,8 @@ impl Default for InputPipelineConfig {
             deadzone: DeadzoneConfig::default(),
             direction: DirectionConfig::default(),
             dial: DialConfig::default(),
+            mouse: MouseConfig::default(),
+            imu: ImuConfig::default(),
             chord_rules: Vec::new(),
         }
     }
@@ -56,6 +62,8 @@ pub struct InputSnapshot {
     pub right_dir4: Option<Direction4>,
     pub left_dir8: Option<Direction8>,
     pub right_dir8: Option<Direction8>,
+    pub mouse: Option<MouseState>,
+    pub imu: Option<ImuState>,
 }
 
 /// High-level input events produced by [`InputPipeline`].
@@ -83,6 +91,14 @@ pub enum InputEvent {
         event: DialEvent,
         timestamp_us: u64,
     },
+    MouseSurfaceChanged {
+        on_surface: bool,
+        timestamp_us: u64,
+    },
+    MouseMoved(MouseEvent),
+    MouseSlider(MouseSliderEvent),
+    ImuUpdated(ImuState),
+    ImuGesture(ImuGestureEvent),
     FailsafeReset {
         released_buttons: Buttons,
         timestamp_us: u64,
@@ -97,6 +113,8 @@ pub struct InputPipeline {
     chords: ChordEngine,
     left_stick: Option<StickProcessor>,
     right_stick: Option<StickProcessor>,
+    mouse: Option<MouseProcessor>,
+    imu: Option<ImuProcessor>,
     failsafe: FailsafeTracker,
 }
 
@@ -132,6 +150,8 @@ impl InputPipeline {
                 },
             )
         });
+        let mouse = caps.has_mouse_sensor.then(|| MouseProcessor::new(config.mouse));
+        let imu = caps.has_imu.then(|| ImuProcessor::new(config.imu));
 
         Self {
             snapshot: InputSnapshot {
@@ -145,11 +165,15 @@ impl InputPipeline {
                 right_dir4: caps.has_right_stick.then_some(Direction4::Neutral),
                 left_dir8: caps.has_left_stick.then_some(Direction8::Neutral),
                 right_dir8: caps.has_right_stick.then_some(Direction8::Neutral),
+                mouse: None,
+                imu: None,
             },
             gestures: ButtonGestureEngine::new(config.gesture),
             chords: ChordEngine::new(config.chord_rules),
             left_stick,
             right_stick,
+            mouse,
+            imu,
             failsafe: FailsafeTracker::new(),
         }
     }
@@ -190,6 +214,32 @@ impl InputPipeline {
             emit_stick_events(StickSide::Right, out, now_us, &mut events);
         }
 
+        if let (Some(proc), Some(raw_mouse)) = (self.mouse.as_mut(), report.mouse) {
+            let out = proc.process(now_us, raw_mouse);
+            self.snapshot.mouse = Some(out.state);
+            if let Some(on_surface) = out.surface_changed {
+                events.push(InputEvent::MouseSurfaceChanged {
+                    on_surface,
+                    timestamp_us: now_us,
+                });
+            }
+            if let Some(moved) = out.moved {
+                events.push(InputEvent::MouseMoved(moved));
+            }
+            if let Some(slider) = out.slider {
+                events.push(InputEvent::MouseSlider(slider));
+            }
+        }
+
+        if let (Some(proc), Some(raw_motion)) = (self.imu.as_mut(), report.motion) {
+            let out = proc.process(now_us, raw_motion);
+            self.snapshot.imu = Some(out.state);
+            events.push(InputEvent::ImuUpdated(out.state));
+            for gesture in out.gestures {
+                events.push(InputEvent::ImuGesture(gesture));
+            }
+        }
+
         let left_active = self
             .snapshot
             .left_stick
@@ -202,6 +252,14 @@ impl InputPipeline {
             .observe(report.buttons, left_active, right_active);
 
         events
+    }
+
+    /// Sets the current IMU orientation as the zero reference for relative outputs.
+    pub fn recenter_imu(&mut self) {
+        if let Some(proc) = self.imu.as_mut() {
+            proc.recenter();
+            self.snapshot.imu = proc.state();
+        }
     }
 
     /// Advances idle gesture timers (long press, auto-repeat, double-tap expiration) at `now_us`.
@@ -238,6 +296,22 @@ impl InputPipeline {
             self.snapshot.right_dir4 = Some(Direction4::Neutral);
             self.snapshot.right_dir8 = Some(Direction8::Neutral);
             emit_stick_events(StickSide::Right, out, now_us, &mut events);
+        }
+
+        if let Some(proc) = self.mouse.as_mut() {
+            let (reset_state, was_on_surface) = proc.reset();
+            self.snapshot.mouse = self.snapshot.mouse.map(|_| reset_state);
+            if was_on_surface {
+                events.push(InputEvent::MouseSurfaceChanged {
+                    on_surface: false,
+                    timestamp_us: now_us,
+                });
+            }
+        }
+
+        if let Some(proc) = self.imu.as_mut() {
+            proc.reset();
+            self.snapshot.imu = None;
         }
 
         if !summary.released_buttons.is_empty()
@@ -305,7 +379,8 @@ mod tests {
     use super::*;
     use crate::chord::ChordMode;
     use crate::gesture::ButtonGestureKind;
-    use joy2_protocol::{Button, StickRaw};
+    use crate::mouse::{MouseAxisLock, MouseSliderAxis};
+    use joy2_protocol::{Button, ImuSampleRaw, MotionBlockRaw, MouseRaw, StickRaw};
 
     fn make_report(buttons: Buttons, left_stick: Option<StickRaw>) -> DecodedInputReport {
         DecodedInputReport {
@@ -316,6 +391,10 @@ mod tests {
             buttons,
             left_stick,
             right_stick: None,
+            sensor_flags: 0x30,
+            nfc_status: None,
+            mouse: None,
+            motion: None,
         }
     }
 
@@ -394,5 +473,91 @@ mod tests {
                 ..
             })
         )));
+    }
+
+    #[test]
+    fn pipeline_processes_mouse_imu_and_resets_surface_on_disconnect() {
+        let cfg = InputPipelineConfig {
+            mouse: MouseConfig {
+                axis_lock: MouseAxisLock::AutoDominant,
+                auto_lock_threshold: 10.0,
+                enable_slider: true,
+                slider_step_units: 20.0,
+                ..Default::default()
+            },
+            imu: ImuConfig {
+                auto_calibrate_gyro_bias: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pipe = InputPipeline::new(DeviceKind::JoyCon2Right, cfg);
+
+        let report = DecodedInputReport {
+            kind: DeviceKind::JoyCon2Right,
+            report_id: 0x08,
+            packet_counter: 1,
+            power: PowerInfo::from_byte(0x0c),
+            buttons: Buttons::empty(),
+            left_stick: None,
+            right_stick: Some(StickRaw { x: 2048, y: 2048 }),
+            sensor_flags: 0x38,
+            nfc_status: Some(0),
+            mouse: Some(MouseRaw {
+                dx: 24,
+                dy: 2,
+                surface_quality: 0x20,
+            }),
+            motion: Some(MotionBlockRaw {
+                timestamp_ms: 100,
+                delta_ms: 29,
+                format: 0x0F,
+                flags: 3,
+                gyro_integral: [0; 3],
+                samples: [
+                    ImuSampleRaw {
+                        accel: [0, 0, 4096],
+                        gyro: None,
+                    },
+                    ImuSampleRaw {
+                        accel: [0, 0, 4096],
+                        gyro: Some([0, 0, 3277]),
+                    },
+                    ImuSampleRaw {
+                        accel: [0, 0, 4096],
+                        gyro: Some([0, 0, 3277]),
+                    },
+                ],
+            }),
+        };
+
+        let evs = pipe.process_report(29_000, &report);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            InputEvent::MouseSurfaceChanged {
+                on_surface: true,
+                ..
+            }
+        )));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            InputEvent::MouseSlider(s) if s.axis == MouseSliderAxis::Horizontal && s.steps == 1
+        )));
+        assert!(evs.iter().any(|e| matches!(e, InputEvent::ImuUpdated(_))));
+
+        pipe.recenter_imu();
+        let recentered = pipe.snapshot().imu.expect("imu snapshot present");
+        assert!(recentered.euler.yaw_deg.abs() < 0.01);
+
+        let disconnect_evs = pipe.on_disconnect(60_000);
+        assert!(disconnect_evs.iter().any(|e| matches!(
+            e,
+            InputEvent::MouseSurfaceChanged {
+                on_surface: false,
+                ..
+            }
+        )));
+        assert!(!pipe.snapshot().mouse.unwrap().on_surface);
+        assert!(pipe.snapshot().imu.is_none());
     }
 }

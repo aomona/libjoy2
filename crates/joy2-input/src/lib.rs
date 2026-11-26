@@ -7,6 +7,8 @@
 pub mod chord;
 pub mod failsafe;
 pub mod gesture;
+pub mod imu;
+pub mod mouse;
 pub mod pipeline;
 pub mod stick;
 
@@ -15,9 +17,17 @@ pub use failsafe::{FailsafeSummary, FailsafeTracker};
 pub use gesture::{
     ButtonGestureEngine, ButtonGestureEvent, ButtonGestureKind, GestureConfig,
 };
+pub use imu::{
+    ACCEL_LSB_PER_G, DEFAULT_GYRO_DPS_PER_LSB, EulerAngles, ImuConfig, ImuGestureEvent,
+    ImuGestureKind, ImuProcessOutput, ImuProcessor, ImuState, ImuTiltDirection, Quaternion, Vec3,
+};
 pub use joy2_protocol::{
-    Button, Buttons, Capabilities, DecodedInputReport, DeviceKind, Orientation, PowerInfo,
-    StickRaw, StickSide,
+    Button, Buttons, Capabilities, DEFAULT_MOUSE_LIFT_THRESHOLD, DecodedInputReport, DeviceKind,
+    ImuSampleRaw, MotionBlockRaw, MouseRaw, Orientation, PowerInfo, StickRaw, StickSide,
+};
+pub use mouse::{
+    MouseAxisLock, MouseConfig, MouseEvent, MouseProcessOutput, MouseProcessor, MouseSliderAxis,
+    MouseSliderEvent, MouseState,
 };
 pub use pipeline::{InputEvent, InputPipeline, InputPipelineConfig, InputSnapshot};
 pub use stick::{

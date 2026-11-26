@@ -14,6 +14,21 @@ pub const MIN_JOYCON2_REPORT_LEN: usize = 0x08;
 /// Minimum length (bytes) required for Pro Controller 2 (`0x09`) BLE input reports.
 pub const MIN_PROCON2_REPORT_LEN: usize = 0x0B;
 
+/// Byte length of the Switch 2 packed 3-sample Motion/IMU block (`0x28` = 40 bytes = 320 bits).
+pub const MOTION_BLOCK_LEN: usize = 0x28;
+
+/// Sensor-active flag bit in the report status byte (`0x08` on JC2L/R, `0x0B` on ProCon 2: `0x30` idle -> `0x38` active).
+pub const SENSOR_FLAG_ACTIVE: u8 = 0x08;
+
+/// Optical mouse surface quality sentinel indicating the sensor is lifted or sees no surface.
+pub const MOUSE_SURFACE_LIFTED: u8 = 0xFF;
+
+/// Calibrated default surface-contact threshold (`surface_quality < threshold` = on surface).
+///
+/// Verified on Joy-Con 2 (L) and (R) hardware: `0x04..=0x26` while resting/sliding on a desk,
+/// `0x4d..=0x5e` during near-hand hover, and `0x76..=0xFF` when lifted away from surfaces.
+pub const DEFAULT_MOUSE_LIFT_THRESHOLD: u8 = 0x40;
+
 /// Errors returned while decoding binary controller payloads or capture hex strings.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -52,6 +67,147 @@ impl PowerInfo {
     }
 }
 
+/// Raw optical mouse sensor telemetry decoded from Joy-Con 2 reports (`0x09..=0x0D`, 5 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MouseRaw {
+    /// Relative horizontal displacement (`+dx` = right on desk for both L and R).
+    pub dx: i16,
+    /// Relative vertical displacement (`+dy` = toward user / screen-down for both L and R).
+    pub dy: i16,
+    /// Surface distance/quality (`0x04..=0x26` on desk, `0x76..=0xFF` hovering/lifted).
+    pub surface_quality: u8,
+}
+
+impl MouseRaw {
+    /// Returns `true` when `surface_quality` is below [`DEFAULT_MOUSE_LIFT_THRESHOLD`] (`0x40`).
+    #[must_use]
+    pub const fn is_on_surface(self) -> bool {
+        self.surface_quality < DEFAULT_MOUSE_LIFT_THRESHOLD
+    }
+}
+
+/// Single IMU sample within [`MotionBlockRaw`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ImuSampleRaw {
+    /// Linear acceleration `(X, Y, Z)` scaled so `4096 = 1 G`.
+    pub accel: [i16; 3],
+    /// Angular velocity `(X, Y, Z)` in raw gyroscope units (present for samples 1 and 2).
+    pub gyro: Option<[i16; 3]>,
+}
+
+/// Verified 320-bit (`0x28` = 40-byte) packed 3-sample Motion/IMU block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MotionBlockRaw {
+    pub timestamp_ms: u16,
+    pub delta_ms: u16,
+    pub format: u8,
+    pub flags: u8,
+    pub gyro_integral: [i32; 3],
+    pub samples: [ImuSampleRaw; 3],
+}
+
+impl MotionBlockRaw {
+    /// Parses a 40-byte (`0x28`) LSB-first packed Motion/IMU block.
+    pub fn parse(block: &[u8]) -> Result<Self, ProtocolError> {
+        if block.len() < MOTION_BLOCK_LEN {
+            return Err(ProtocolError::PayloadTooShort {
+                expected: MOTION_BLOCK_LEN,
+                actual: block.len(),
+            });
+        }
+
+        let timestamp_ms = read_bits_u32(block, 0, 12) as u16;
+        let delta_ms = read_bits_u32(block, 12, 12) as u16;
+        let format = read_bits_u32(block, 24, 8) as u8;
+        let flags = read_bits_u32(block, 32, 5) as u8;
+
+        let gyro_integral = [
+            read_bits_i32(block, 37, 21),
+            read_bits_i32(block, 58, 21),
+            read_bits_i32(block, 79, 21),
+        ];
+
+        let s0_accel = [
+            read_bits_i32(block, 100, 14) as i16,
+            read_bits_i32(block, 114, 14) as i16,
+            read_bits_i32(block, 128, 14) as i16,
+        ];
+        let s1_gyro = [
+            read_bits_i32(block, 142, 16) as i16,
+            read_bits_i32(block, 158, 16) as i16,
+            read_bits_i32(block, 174, 16) as i16,
+        ];
+        // Sample 1 accel uses 13-bit signed integers at half sensitivity; scale by 2 to match 4096 = 1 G.
+        let s1_accel = [
+            (read_bits_i32(block, 190, 13) * 2) as i16,
+            (read_bits_i32(block, 203, 13) * 2) as i16,
+            (read_bits_i32(block, 216, 13) * 2) as i16,
+        ];
+        let s2_gyro = [
+            read_bits_i32(block, 229, 16) as i16,
+            read_bits_i32(block, 245, 16) as i16,
+            read_bits_i32(block, 261, 16) as i16,
+        ];
+        let s2_accel = [
+            read_bits_i32(block, 277, 14) as i16,
+            read_bits_i32(block, 291, 14) as i16,
+            read_bits_i32(block, 305, 14) as i16,
+        ];
+
+        Ok(Self {
+            timestamp_ms,
+            delta_ms,
+            format,
+            flags,
+            gyro_integral,
+            samples: [
+                ImuSampleRaw {
+                    accel: s0_accel,
+                    gyro: None,
+                },
+                ImuSampleRaw {
+                    accel: s1_accel,
+                    gyro: Some(s1_gyro),
+                },
+                ImuSampleRaw {
+                    accel: s2_accel,
+                    gyro: Some(s2_gyro),
+                },
+            ],
+        })
+    }
+
+    /// Returns the newest acceleration sample (`samples[2].accel`).
+    #[must_use]
+    pub const fn latest_accel(&self) -> [i16; 3] {
+        self.samples[2].accel
+    }
+
+    /// Returns the newest angular velocity sample (`samples[2].gyro`).
+    #[must_use]
+    pub const fn latest_gyro(&self) -> [i16; 3] {
+        match self.samples[2].gyro {
+            Some(g) => g,
+            None => [0, 0, 0],
+        }
+    }
+
+    /// Computes the signed 21-bit wrapping difference `self.gyro_integral - previous.gyro_integral`.
+    #[must_use]
+    pub fn gyro_integral_delta(&self, previous: &Self) -> [i32; 3] {
+        const MOD: i32 = 1 << 21;
+        const HALF: i32 = 1 << 20;
+        [
+            (self.gyro_integral[0] - previous.gyro_integral[0] + HALF).rem_euclid(MOD) - HALF,
+            (self.gyro_integral[1] - previous.gyro_integral[1] + HALF).rem_euclid(MOD) - HALF,
+            (self.gyro_integral[2] - previous.gyro_integral[2] + HALF).rem_euclid(MOD) - HALF,
+        ]
+    }
+}
+
 /// Verified decoded input report produced from BLE notifications `0x07`, `0x08`, or `0x09`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -63,6 +219,11 @@ pub struct DecodedInputReport {
     pub buttons: Buttons,
     pub left_stick: Option<StickRaw>,
     pub right_stick: Option<StickRaw>,
+    pub sensor_flags: u8,
+    /// Optional 1-byte NFC status (`0x0E` on Joy-Con 2 (R), `0x0D` on Pro Controller 2; `None` on Joy-Con 2 (L)).
+    pub nfc_status: Option<u8>,
+    pub mouse: Option<MouseRaw>,
+    pub motion: Option<MotionBlockRaw>,
 }
 
 /// Decodes a BLE notification payload using `characteristic` (or `fallback_kind` if generic).
@@ -84,6 +245,27 @@ pub fn decode_input_report(
     }
 }
 
+fn decode_joycon2_sensors(
+    payload: &[u8],
+    motion_len_offset: usize,
+) -> (u8, Option<MouseRaw>, Option<MotionBlockRaw>) {
+    let sensor_flags = payload.get(0x08).copied().unwrap_or(0);
+    let mouse = (payload.len() >= 0x0E
+        && ((sensor_flags & SENSOR_FLAG_ACTIVE) != 0
+            || payload[0x09..0x0E].iter().any(|&b| b != 0)))
+    .then(|| MouseRaw {
+        dx: read_i16_le(payload, 0x09),
+        dy: read_i16_le(payload, 0x0B),
+        surface_quality: payload[0x0D],
+    });
+    let motion_start = motion_len_offset + 1;
+    let motion = (payload.len() >= motion_start + MOTION_BLOCK_LEN
+        && payload[motion_len_offset] == MOTION_BLOCK_LEN as u8)
+        .then(|| MotionBlockRaw::parse(&payload[motion_start..motion_start + MOTION_BLOCK_LEN]).ok())
+        .flatten();
+    (sensor_flags, mouse, motion)
+}
+
 /// Decodes Joy-Con 2 (L) input notification (`cc1bbbb5-...`, Report `0x07`).
 pub fn decode_joycon2_left(payload: &[u8]) -> Result<DecodedInputReport, ProtocolError> {
     if payload.len() < MIN_JOYCON2_REPORT_LEN {
@@ -101,6 +283,7 @@ pub fn decode_joycon2_left(payload: &[u8]) -> Result<DecodedInputReport, Protoco
         payload[0x06],
         payload[0x07],
     ]));
+    let (sensor_flags, mouse, motion) = decode_joycon2_sensors(payload, 0x0E);
 
     Ok(DecodedInputReport {
         kind: DeviceKind::JoyCon2Left,
@@ -110,6 +293,10 @@ pub fn decode_joycon2_left(payload: &[u8]) -> Result<DecodedInputReport, Protoco
         buttons,
         left_stick,
         right_stick: None,
+        sensor_flags,
+        nfc_status: None,
+        mouse,
+        motion,
     })
 }
 
@@ -130,6 +317,7 @@ pub fn decode_joycon2_right(payload: &[u8]) -> Result<DecodedInputReport, Protoc
         payload[0x06],
         payload[0x07],
     ]));
+    let (sensor_flags, mouse, motion) = decode_joycon2_sensors(payload, 0x0F);
 
     Ok(DecodedInputReport {
         kind: DeviceKind::JoyCon2Right,
@@ -139,6 +327,10 @@ pub fn decode_joycon2_right(payload: &[u8]) -> Result<DecodedInputReport, Protoc
         buttons,
         left_stick: None,
         right_stick,
+        sensor_flags,
+        nfc_status: payload.get(0x0E).copied(),
+        mouse,
+        motion,
     })
 }
 
@@ -168,6 +360,12 @@ pub fn decode_procon2(payload: &[u8]) -> Result<DecodedInputReport, ProtocolErro
         payload[0x0A],
     ]));
 
+    let sensor_flags = payload.get(0x0B).copied().unwrap_or(0);
+    let motion = (payload.len() >= 0x0F + MOTION_BLOCK_LEN
+        && payload[0x0E] == MOTION_BLOCK_LEN as u8)
+        .then(|| MotionBlockRaw::parse(&payload[0x0F..0x0F + MOTION_BLOCK_LEN]).ok())
+        .flatten();
+
     Ok(DecodedInputReport {
         kind: DeviceKind::ProController2,
         report_id: 0x09,
@@ -176,6 +374,10 @@ pub fn decode_procon2(payload: &[u8]) -> Result<DecodedInputReport, ProtocolErro
         buttons,
         left_stick,
         right_stick,
+        sensor_flags,
+        nfc_status: payload.get(0x0D).copied(),
+        mouse: None,
+        motion,
     })
 }
 
@@ -414,6 +616,25 @@ fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
+#[inline]
+fn read_bits_u32(data: &[u8], start_bit: usize, width: usize) -> u32 {
+    let mut out = 0u32;
+    for i in 0..width {
+        let bit_idx = start_bit + i;
+        if ((data[bit_idx >> 3] >> (bit_idx & 7)) & 1) != 0 {
+            out |= 1u32 << i;
+        }
+    }
+    out
+}
+
+#[inline]
+fn read_bits_i32(data: &[u8], start_bit: usize, width: usize) -> i32 {
+    let raw = read_bits_u32(data, start_bit, width);
+    let shift = 32 - width;
+    ((raw << shift) as i32) >> shift
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +684,30 @@ mod tests {
                 actual: 10,
             }
         );
+
+        let err4 = MotionBlockRaw::parse(&[0u8; 39]).unwrap_err();
+        assert_eq!(
+            err4,
+            ProtocolError::PayloadTooShort {
+                expected: MOTION_BLOCK_LEN,
+                actual: 39,
+            }
+        );
+    }
+
+    #[test]
+    fn accepts_minimal_length_reports_without_panicking() {
+        let l = decode_joycon2_left(&[0u8; MIN_JOYCON2_REPORT_LEN]).unwrap();
+        assert!(l.mouse.is_none());
+        assert!(l.motion.is_none());
+
+        let r = decode_joycon2_right(&[0u8; MIN_JOYCON2_REPORT_LEN]).unwrap();
+        assert!(r.mouse.is_none());
+        assert!(r.motion.is_none());
+
+        let p = decode_procon2(&[0u8; MIN_PROCON2_REPORT_LEN]).unwrap();
+        assert!(p.mouse.is_none());
+        assert!(p.motion.is_none());
     }
 
     #[test]
@@ -473,6 +718,7 @@ mod tests {
         jc_l[2] = 0x28; // ZL (0x20) + DpadUp (0x08)
         jc_l[3] = 0xC1; // SL (0x40) + SR (0x80) + Capture (0x01)
         jc_l[5..8].copy_from_slice(&[0xd3, 0xe7, 0x85]);
+        jc_l[8] = 0x30; // idle sensor flag
         let decoded_l = decode_input_report(INPUT_JOYCON2_L, DeviceKind::Unknown, &jc_l).unwrap();
         assert_eq!(decoded_l.kind, DeviceKind::JoyCon2Left);
         assert_eq!(decoded_l.power.battery_level, 3);
@@ -482,6 +728,9 @@ mod tests {
         );
         assert!(decoded_l.left_stick.is_some());
         assert!(decoded_l.right_stick.is_none());
+        assert_eq!(decoded_l.sensor_flags, 0x30);
+        assert!(decoded_l.mouse.is_none());
+        assert!(decoded_l.motion.is_none());
 
         let mut jc_r = [0u8; 63];
         jc_r[0] = 3;
@@ -489,11 +738,15 @@ mod tests {
         jc_r[2] = 0x02; // A
         jc_r[3] = 0x11; // C (0x10) + Home (0x01)
         jc_r[5..8].copy_from_slice(&[0x4c, 0x18, 0x7b]);
+        jc_r[8] = 0x30;
         let decoded_r = decode_input_report(INPUT_JOYCON2_R, DeviceKind::Unknown, &jc_r).unwrap();
         assert_eq!(decoded_r.kind, DeviceKind::JoyCon2Right);
         assert_eq!(decoded_r.buttons, Buttons::A | Buttons::C | Buttons::HOME);
         assert!(decoded_r.left_stick.is_none());
         assert!(decoded_r.right_stick.is_some());
+        assert_eq!(decoded_r.sensor_flags, 0x30);
+        assert!(decoded_r.mouse.is_none());
+        assert!(decoded_r.motion.is_none());
     }
 
     #[test]
@@ -506,6 +759,7 @@ mod tests {
         pro[4] = 0x1F; // Home + Capture + GR + GL + C
         pro[5..8].copy_from_slice(&[0x2b, 0x18, 0x8b]);
         pro[8..11].copy_from_slice(&[0x35, 0x48, 0x80]);
+        pro[11] = 0x30;
 
         let decoded = decode_input_report(INPUT_PROCON2, DeviceKind::Unknown, &pro).unwrap();
         assert_eq!(decoded.kind, DeviceKind::ProController2);
@@ -524,6 +778,146 @@ mod tests {
         );
         assert!(decoded.left_stick.is_some());
         assert!(decoded.right_stick.is_some());
+        assert_eq!(decoded.sensor_flags, 0x30);
+        assert!(decoded.mouse.is_none());
+        assert!(decoded.motion.is_none());
+    }
+
+    #[test]
+    fn decodes_real_jc2r_motion_blocks_and_mouse_telemetry() {
+        let samples = [
+            (
+                "5cd4010f63852e2aa04568d1ec297411170eb680667fe53f50701117875860a5bff09f4da822861c",
+                1116u16,
+                29u16,
+                [670i16, 1117, 3607],
+                [728i16, -614, -107],
+                [640i16, 1116, 3630],
+                [708i16, -725, -123],
+                [620i16, 1109, 3651],
+            ),
+            (
+                "78c4010f83b3302690c5c4ceac253811548e74c099bfa9bf48401133272c60ee3fc8bf43a022f61c",
+                1144u16,
+                28u16,
+                [602i16, 1102, 3668],
+                [466i16, -409, -346],
+                [580i16, 1104, 3686],
+                [353i16, -141, -447],
+                [541i16, 1108, 3707],
+            ),
+            (
+                "95d4010f837b31aa9645e5c9cc1e541190ce46c05080823f385811552724804800bc7f3420238a1d",
+                1173u16,
+                29u16,
+                [492i16, 1109, 3728],
+                [283i16, 323, -502],
+                [448i16, 1110, 3754],
+                [289i16, 580, -544],
+                [419i16, 1124, 3781],
+            ),
+        ];
+
+        let mut prev_motion: Option<MotionBlockRaw> = None;
+        for (idx, (motion_hex, ts, dt, a0, g1, a1, g2, a2)) in samples.iter().enumerate() {
+            let block = hex::decode(motion_hex).unwrap();
+            let mut pkt = [0u8; 63];
+            pkt[0] = idx as u8;
+            pkt[1] = 0x0c;
+            pkt[5..8].copy_from_slice(&[0x00, 0x08, 0x80]);
+            pkt[8] = 0x38;
+            // Optical mouse telemetry (dx = -12, dy = +34, on-desk quality = 0x10)
+            pkt[0x09..0x0B].copy_from_slice(&(-12i16).to_le_bytes());
+            pkt[0x0B..0x0D].copy_from_slice(&(34i16).to_le_bytes());
+            pkt[0x0D] = 0x10;
+            pkt[0x0E] = 0x00;
+            pkt[0x0F] = MOTION_BLOCK_LEN as u8;
+            pkt[0x10..0x38].copy_from_slice(&block);
+
+            let decoded =
+                decode_input_report(INPUT_JOYCON2_R, DeviceKind::Unknown, &pkt).unwrap();
+            assert_eq!(decoded.sensor_flags, 0x38);
+            assert_eq!(decoded.nfc_status, Some(0x00));
+            let mouse = decoded.mouse.expect("mouse present");
+            assert_eq!(mouse.dx, -12);
+            assert_eq!(mouse.dy, 34);
+            assert_eq!(mouse.surface_quality, 0x10);
+            assert!(mouse.is_on_surface());
+            assert!(!MouseRaw {
+                dx: 0,
+                dy: 0,
+                surface_quality: 0x4d,
+            }
+            .is_on_surface());
+
+            let motion = decoded.motion.expect("motion present");
+            assert_eq!(motion.timestamp_ms, *ts);
+            assert_eq!(motion.delta_ms, *dt);
+            assert_eq!(motion.format, 0x0F);
+            assert_eq!(motion.flags, 3);
+            assert_eq!(motion.samples[0].accel, *a0);
+            assert_eq!(motion.samples[0].gyro, None);
+            assert_eq!(motion.samples[1].accel, *a1);
+            assert_eq!(motion.samples[1].gyro, Some(*g1));
+            assert_eq!(motion.samples[2].accel, *a2);
+            assert_eq!(motion.samples[2].gyro, Some(*g2));
+            assert_eq!(motion.latest_accel(), *a2);
+            assert_eq!(motion.latest_gyro(), *g2);
+
+            if let Some(prev) = prev_motion {
+                let d_int = motion.gyro_integral_delta(&prev);
+                // Gyro integral changes smoothly across 28-29 ms.
+                assert!(d_int.iter().all(|&v| v.abs() < 10_000));
+            }
+            prev_motion = Some(motion);
+        }
+    }
+
+    #[test]
+    fn decodes_joycon2_left_mouse_and_motion_without_nfc_offset() {
+        let block = hex::decode(
+            "5cd4010f63852e2aa04568d1ec297411170eb680667fe53f50701117875860a5bff09f4da822861c",
+        )
+        .unwrap();
+        let mut pkt = [0u8; 63];
+        pkt[0] = 7;
+        pkt[1] = 0x0c;
+        pkt[5..8].copy_from_slice(&[0x00, 0x08, 0x80]);
+        pkt[8] = 0x38;
+        pkt[0x09..0x0B].copy_from_slice(&(-58i16).to_le_bytes());
+        pkt[0x0B..0x0D].copy_from_slice(&(-133i16).to_le_bytes());
+        pkt[0x0D] = 0x0c;
+        // On Joy-Con 2 (L), byte 0x0E is MotionBlockLen (0x28), with payload at 0x0F..=0x36.
+        pkt[0x0E] = MOTION_BLOCK_LEN as u8;
+        pkt[0x0F..0x37].copy_from_slice(&block);
+
+        let decoded = decode_input_report(INPUT_JOYCON2_L, DeviceKind::Unknown, &pkt).unwrap();
+        assert_eq!(decoded.sensor_flags, 0x38);
+        assert_eq!(decoded.nfc_status, None);
+        let mouse = decoded.mouse.expect("mouse present");
+        assert_eq!(mouse.dx, -58);
+        assert_eq!(mouse.dy, -133);
+        assert_eq!(mouse.surface_quality, 0x0c);
+        assert!(mouse.is_on_surface());
+
+        let motion = decoded.motion.expect("JC2L motion block at 0x0E/0x0F");
+        assert_eq!(motion.timestamp_ms, 1116);
+        assert_eq!(motion.delta_ms, 29);
+        assert_eq!(motion.samples[0].accel, [670, 1117, 3607]);
+    }
+
+    #[test]
+    fn gyro_integral_delta_handles_21bit_wraparound() {
+        let a = MotionBlockRaw {
+            gyro_integral: [1_048_570, -1_048_570, 0],
+            ..Default::default()
+        };
+        let b = MotionBlockRaw {
+            gyro_integral: [-1_048_570, 1_048_570, -25],
+            ..Default::default()
+        };
+        // -1_048_570 - 1_048_570 mod 2^21 == +12; 1_048_570 - (-1_048_570) mod 2^21 == -12.
+        assert_eq!(b.gyro_integral_delta(&a), [12, -12, -25]);
     }
 
     #[test]

@@ -5,11 +5,14 @@ use crate::transport::{BleConnection, DeviceId, WriteMode};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use joy2_input::{
-    ChordRule, DeadzoneConfig, DirectionConfig, DialConfig, GestureConfig, InputEvent,
-    InputPipeline, InputPipelineConfig, InputSnapshot, Orientation, StickCalibration,
+    ChordRule, DeadzoneConfig, DialConfig, DirectionConfig, GestureConfig, ImuConfig, InputEvent,
+    InputPipeline, InputPipelineConfig, InputSnapshot, MouseConfig, Orientation, StickCalibration,
 };
+use joy2_protocol::uuid::COMMAND_WRITE;
 use joy2_protocol::{
-    Capabilities, DecodedInputReport, DeviceKind, PowerInfo, decode_input_report,
+    Capabilities, DecodedInputReport, DeviceKind, FeatureMask, HapticPreset, PlayerLedMask,
+    PowerInfo, build_activate_features, build_play_haptic_preset, build_set_feature_mask,
+    build_set_player_leds, build_spi_flash_read, decode_input_report,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,6 +87,10 @@ pub struct ControllerConfig {
     pub reconnect: ReconnectPolicy,
     pub event_channel_capacity: usize,
     pub emit_raw_reports: bool,
+    /// Optional controller sensor/feature activation mask written upon connect (and reconnect).
+    pub feature_mask: Option<FeatureMask>,
+    /// Delay inserted between the two `0x0C 0x91` feature activation commands (default `500 ms`).
+    pub feature_activation_delay: Duration,
 }
 
 impl Default for ControllerConfig {
@@ -93,6 +100,8 @@ impl Default for ControllerConfig {
             reconnect: ReconnectPolicy::default(),
             event_channel_capacity: 1024,
             emit_raw_reports: false,
+            feature_mask: None,
+            feature_activation_delay: Duration::from_millis(500),
         }
     }
 }
@@ -153,6 +162,60 @@ impl ControllerConfig {
     }
 
     #[must_use]
+    pub fn with_mouse_config(mut self, mouse: MouseConfig) -> Self {
+        self.input.mouse = mouse;
+        self
+    }
+
+    #[must_use]
+    pub fn with_imu_config(mut self, imu: ImuConfig) -> Self {
+        self.input.imu = imu;
+        self
+    }
+
+    #[must_use]
+    pub fn with_feature_mask(mut self, mask: FeatureMask) -> Self {
+        self.feature_mask = Some(mask);
+        self
+    }
+
+    #[must_use]
+    pub fn with_imu(mut self, enabled: bool) -> Self {
+        let base = FeatureMask::BUTTONS | FeatureMask::STICKS;
+        let cur = self.feature_mask.unwrap_or(base);
+        if enabled {
+            self.feature_mask = Some(cur | base | FeatureMask::IMU);
+        } else if let Some(mask) = self.feature_mask {
+            self.feature_mask = Some(mask - FeatureMask::IMU);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_mouse_sensor(mut self, enabled: bool) -> Self {
+        let base = FeatureMask::BUTTONS | FeatureMask::STICKS;
+        let cur = self.feature_mask.unwrap_or(base);
+        if enabled {
+            self.feature_mask = Some(cur | base | FeatureMask::MOUSE);
+        } else if let Some(mask) = self.feature_mask {
+            self.feature_mask = Some(mask - FeatureMask::MOUSE);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_all_sensors(mut self) -> Self {
+        self.feature_mask = Some(FeatureMask::ALL);
+        self
+    }
+
+    #[must_use]
+    pub fn with_feature_activation_delay(mut self, delay: Duration) -> Self {
+        self.feature_activation_delay = delay;
+        self
+    }
+
+    #[must_use]
     pub fn with_reconnect_policy(mut self, policy: ReconnectPolicy) -> Self {
         self.reconnect = policy;
         self
@@ -208,9 +271,33 @@ enum ActorCommand {
         mode: WriteMode,
         reply: oneshot::Sender<Result<(), Joy2Error>>,
     },
+    SetFeatureMask {
+        mask: FeatureMask,
+        delay: Duration,
+        reply: oneshot::Sender<Result<(), Joy2Error>>,
+    },
+    RecenterImu,
     Disconnect {
         reply: oneshot::Sender<Result<(), Joy2Error>>,
     },
+}
+
+/// Executes the verified two-step `0x0C 0x91` sensor/feature activation sequence on `COMMAND_WRITE`.
+pub(crate) async fn activate_feature_mask_on_conn(
+    conn: &mut dyn BleConnection,
+    mask: FeatureMask,
+    delay: Duration,
+) -> Result<(), Joy2Error> {
+    let step1 = build_set_feature_mask(mask);
+    conn.write(COMMAND_WRITE, &step1, WriteMode::WithoutResponse)
+        .await?;
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let step2 = build_activate_features(mask);
+    conn.write(COMMAND_WRITE, &step2, WriteMode::WithoutResponse)
+        .await?;
+    Ok(())
 }
 
 /// Handle to a connected Switch 2 controller running an asynchronous input pipeline.
@@ -219,6 +306,7 @@ pub struct Controller {
     id: DeviceId,
     kind: DeviceKind,
     capabilities: Capabilities,
+    feature_activation_delay: Duration,
     snapshot_rx: watch::Receiver<ControllerSnapshot>,
     event_tx: broadcast::Sender<ControllerEvent>,
     cmd_tx: mpsc::Sender<ActorCommand>,
@@ -249,6 +337,7 @@ impl Controller {
             id: id.clone(),
             kind,
             capabilities: kind.capabilities(),
+            feature_activation_delay: config.feature_activation_delay,
             snapshot_rx,
             event_tx: event_tx.clone(),
             cmd_tx,
@@ -325,6 +414,79 @@ impl Controller {
             .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
     }
 
+    /// Runs the two-step `0x0C 0x91` feature activation sequence on the active controller connection.
+    pub async fn set_feature_mask(&self, mask: FeatureMask) -> Result<(), Joy2Error> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::SetFeatureMask {
+                mask,
+                delay: self.feature_activation_delay,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
+    }
+
+    /// Sets the 4-bit player LED mask (bits `0..=3`) using `0x09 0x91`.
+    pub async fn set_player_leds(&self, led_mask: u8) -> Result<(), Joy2Error> {
+        if self.capabilities.player_led_count == 0 {
+            return Err(Joy2Error::UnsupportedCapability("player_leds"));
+        }
+        self.send_raw_command(
+            COMMAND_WRITE,
+            build_set_player_leds(led_mask).to_vec(),
+            WriteMode::WithoutResponse,
+        )
+        .await
+    }
+
+    /// Sets the 4 player LEDs using a typed [`PlayerLedMask`].
+    pub async fn set_player_led_mask(&self, mask: PlayerLedMask) -> Result<(), Joy2Error> {
+        self.set_player_leds(mask.bits()).await
+    }
+
+    /// Triggers a built-in HD Rumble 2 haptic preset (`0x0A 0x91`).
+    pub async fn play_haptic_preset(&self, sample_id: u8) -> Result<(), Joy2Error> {
+        if !self.capabilities.has_haptics {
+            return Err(Joy2Error::UnsupportedCapability("haptics"));
+        }
+        self.send_raw_command(
+            COMMAND_WRITE,
+            build_play_haptic_preset(sample_id).to_vec(),
+            WriteMode::WithoutResponse,
+        )
+        .await
+    }
+
+    /// Triggers a built-in HD Rumble 2 preset using a typed [`HapticPreset`].
+    pub async fn play_haptic(&self, preset: HapticPreset) -> Result<(), Joy2Error> {
+        self.play_haptic_preset(preset.sample_id()).await
+    }
+
+    /// Sends a SPI flash read request (`0x02 0x91`) for `length` bytes starting at `address`.
+    pub async fn request_spi_flash_read(&self, address: u32, length: u8) -> Result<(), Joy2Error> {
+        self.send_raw_command(
+            COMMAND_WRITE,
+            build_spi_flash_read(address, length).to_vec(),
+            WriteMode::WithoutResponse,
+        )
+        .await
+    }
+
+    /// Re-zeros the IMU attitude processor around the current physical controller orientation.
+    pub async fn recenter_imu(&self) -> Result<(), Joy2Error> {
+        if !self.capabilities.has_imu {
+            return Err(Joy2Error::UnsupportedCapability("imu"));
+        }
+        self.cmd_tx
+            .send(ActorCommand::RecenterImu)
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))
+    }
+
     /// Gracefully disconnects the controller and flushes all active inputs via failsafe.
     pub async fn disconnect(&self) -> Result<(), Joy2Error> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -356,6 +518,7 @@ async fn run_controller_actor(
     let start = Instant::now();
     let mut conn_state = ConnectionState::Connected;
     let mut last_power: Option<PowerInfo> = None;
+    let mut active_feature_mask = config.feature_mask;
 
     let mut notif_stream = match conn.notifications().await {
         Ok(s) => s,
@@ -441,6 +604,16 @@ async fn run_controller_actor(
                             let res = conn.write(char_uuid, &data, mode).await;
                             let _ = reply.send(res);
                         }
+                        ActorCommand::SetFeatureMask { mask, delay, reply } => {
+                            active_feature_mask = Some(mask);
+                            let res =
+                                activate_feature_mask_on_conn(conn.as_mut(), mask, delay).await;
+                            let _ = reply.send(res);
+                        }
+                        ActorCommand::RecenterImu => {
+                            pipeline.recenter_imu();
+                            publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
+                        }
                         ActorCommand::Disconnect { reply } => {
                             disconnect_reply = Some(reply);
                             manual_stop = true;
@@ -518,8 +691,13 @@ async fn run_controller_actor(
                             publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
                             break 'session;
                         }
-                        Some(ActorCommand::Write { reply, .. }) => {
+                        Some(ActorCommand::Write { reply, .. })
+                        | Some(ActorCommand::SetFeatureMask { reply, .. }) => {
                             let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
+                        }
+                        Some(ActorCommand::RecenterImu) => {
+                            pipeline.recenter_imu();
+                            publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
                         }
                     }
                 }
@@ -531,8 +709,21 @@ async fn run_controller_actor(
             match connector().await {
                 Ok(mut new_conn) => {
                     let init_res = async {
-                        let _ = new_conn.discover_gatt().await?;
+                        let profile = new_conn.discover_gatt().await?;
                         new_conn.subscribe(input_uuid).await?;
+                        if let Some(mask) = active_feature_mask {
+                            if profile.find_characteristic(COMMAND_WRITE).is_none() {
+                                return Err(Joy2Error::HandshakeFailed(format!(
+                                    "command write characteristic {COMMAND_WRITE} not present"
+                                )));
+                            }
+                            activate_feature_mask_on_conn(
+                                new_conn.as_mut(),
+                                mask,
+                                config.feature_activation_delay,
+                            )
+                            .await?;
+                        }
                         new_conn.notifications().await
                     }
                     .await;
@@ -616,5 +807,37 @@ mod tests {
         assert_eq!(policy.delay_for_attempt(3), Duration::from_secs(8));
         assert_eq!(policy.delay_for_attempt(4), Duration::from_secs(15));
         assert_eq!(policy.delay_for_attempt(10), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn controller_config_builds_sensor_feature_masks() {
+        let base = ControllerConfig::default();
+        assert_eq!(base.feature_mask, None);
+
+        let imu_only = ControllerConfig::default().with_imu(true);
+        assert_eq!(
+            imu_only.feature_mask,
+            Some(FeatureMask::BUTTONS | FeatureMask::STICKS | FeatureMask::IMU)
+        );
+
+        let both = imu_only.with_mouse_sensor(true);
+        assert_eq!(
+            both.feature_mask,
+            Some(
+                FeatureMask::BUTTONS
+                    | FeatureMask::STICKS
+                    | FeatureMask::IMU
+                    | FeatureMask::MOUSE
+            )
+        );
+
+        let cleared = both.with_imu(false);
+        assert_eq!(
+            cleared.feature_mask,
+            Some(FeatureMask::BUTTONS | FeatureMask::STICKS | FeatureMask::MOUSE)
+        );
+
+        let all = ControllerConfig::default().with_all_sensors();
+        assert_eq!(all.feature_mask, Some(FeatureMask::ALL));
     }
 }

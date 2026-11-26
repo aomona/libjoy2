@@ -9,7 +9,8 @@ use crate::transport::{
 };
 use joy2_protocol::DeviceKind;
 use joy2_protocol::uuid::{
-    PRIMARY_SERVICE, infer_kind_from_characteristics, input_uuid_for, is_known_input_uuid,
+    COMMAND_WRITE, PRIMARY_SERVICE, infer_kind_from_characteristics, input_uuid_for,
+    is_known_input_uuid,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -147,6 +148,21 @@ impl<T: Transport> Joy2Manager<T> {
                 Joy2Error::HandshakeFailed("no subscribable input characteristic found".into())
             })?;
             conn.subscribe(input_uuid).await?;
+
+            if let Some(mask) = config.feature_mask {
+                if profile.find_characteristic(COMMAND_WRITE).is_none() {
+                    return Err(Joy2Error::HandshakeFailed(format!(
+                        "command write characteristic {COMMAND_WRITE} not present"
+                    )));
+                }
+                crate::controller::activate_feature_mask_on_conn(
+                    conn.as_mut(),
+                    mask,
+                    config.feature_activation_delay,
+                )
+                .await?;
+            }
+
             Ok::<_, Joy2Error>((kind, input_uuid))
         }
         .await;
