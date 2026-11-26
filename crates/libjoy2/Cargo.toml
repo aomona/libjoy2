@@ -1,0 +1,33 @@
+[package]
+name = "libjoy2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Cross-platform Rust library for Nintendo Switch 2 Joy-Con 2 and Pro Controller 2 over BLE"
+
+[features]
+default = ["ble-btleplug"]
+ble-btleplug = ["dep:btleplug"]
+serde = ["joy2-protocol/serde", "joy2-input/serde", "dep:serde"]
+mock = ["serde"]
+
+[dependencies]
+joy2-protocol.workspace = true
+joy2-input.workspace = true
+async-trait.workspace = true
+bitflags.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+btleplug = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+joy2-protocol = { path = "../joy2-protocol", features = ["serde"] }
+
+[[test]]
+name = "replay_e2e"
+required-features = ["mock"]

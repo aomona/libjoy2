@@ -1,0 +1,16 @@
+[package]
+name = "joy2-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Runtime-independent input processing, gesture detection, stick calibration, and failsafe engine for libjoy2"
+
+[features]
+default = []
+serde = ["joy2-protocol/serde", "bitflags/serde", "dep:serde"]
+
+[dependencies]
+bitflags.workspace = true
+joy2-protocol.workspace = true
+serde = { workspace = true, optional = true }

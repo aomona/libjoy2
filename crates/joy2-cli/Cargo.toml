@@ -1,0 +1,18 @@
+[package]
+name = "joy2-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Hardware probe, scanner, and live monitor CLI for libjoy2"
+
+[dependencies]
+libjoy2 = { workspace = true, features = ["ble-btleplug", "serde"] }
+joy2-protocol = { workspace = true, features = ["serde"] }
+clap.workspace = true
+futures.workspace = true
+hex.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

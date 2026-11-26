@@ -1,0 +1,23 @@
+[package]
+name = "joy2-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure protocol definitions, GATT UUIDs, and binary decoders for Nintendo Switch 2 controllers"
+
+[features]
+default = []
+serde = ["dep:serde", "dep:serde_json", "uuid/serde", "bitflags/serde"]
+
+[dependencies]
+bitflags.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
