@@ -8,11 +8,14 @@ use crate::transport::{
 };
 use async_trait::async_trait;
 use futures::stream;
-use joy2_protocol::uuid::{COMMAND_WRITE, PRIMARY_SERVICE, infer_kind_from_characteristics};
+use joy2_protocol::uuid::{
+    COMMAND_RESPONSE, COMMAND_WRITE, PRIMARY_SERVICE, infer_kind_from_characteristics,
+};
 use joy2_protocol::{AdvertisementInfo, CaptureDirection, CaptureRecord, DeviceKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 /// Recorded GATT write emitted by a caller during a replay/mock session.
@@ -23,7 +26,7 @@ pub struct RecordedWrite {
     pub mode: WriteMode,
 }
 
-/// Replay transport backed by captured [`CaptureRecord`] traces.
+/// Replay transport backed by captured [`CaptureRecord`] traces and optional SPI flash pages.
 #[derive(Debug, Clone)]
 pub struct ReplayTransport {
     device_id: DeviceId,
@@ -31,6 +34,8 @@ pub struct ReplayTransport {
     advertisement: AdvertisementInfo,
     records: Vec<CaptureRecord>,
     writes: Arc<Mutex<Vec<RecordedWrite>>>,
+    spi_pages: Arc<BTreeMap<u32, Vec<u8>>>,
+    keep_open: bool,
 }
 
 impl ReplayTransport {
@@ -57,7 +62,32 @@ impl ReplayTransport {
             },
             records,
             writes: Arc::new(Mutex::new(Vec::new())),
+            spi_pages: Arc::new(BTreeMap::new()),
+            keep_open: false,
         }
+    }
+
+    /// Populates simulated SPI flash pages returned as `0x02 0x01 0x01 0x04` notifications on
+    /// [`COMMAND_RESPONSE`] whenever `0x02 0x91 0x01 0x04` reads are written to [`COMMAND_WRITE`].
+    #[must_use]
+    pub fn with_spi_flash_pages(
+        mut self,
+        pages: impl IntoIterator<Item = (u32, Vec<u8>)>,
+    ) -> Self {
+        let mut map = BTreeMap::new();
+        for (addr, data) in pages {
+            map.insert(addr, data);
+        }
+        self.spi_pages = Arc::new(map);
+        self
+    }
+
+    /// Keeps the mock notification stream open until [`BleConnection::disconnect`] is called,
+    /// instead of closing immediately after all pre-loaded trace records are emitted.
+    #[must_use]
+    pub fn with_keep_open(mut self, keep_open: bool) -> Self {
+        self.keep_open = keep_open;
+        self
     }
 
     /// Parses a newline-delimited `.jsonl` capture string into a [`ReplayTransport`].
@@ -127,6 +157,9 @@ impl BleScanner for ReplayScanner {
             records: self.transport.records.clone(),
             subscribed: BTreeSet::new(),
             writes: Arc::clone(&self.transport.writes),
+            spi_pages: Arc::clone(&self.transport.spi_pages),
+            keep_open: self.transport.keep_open,
+            spi_tx: None,
             connected: true,
         }))
     }
@@ -137,6 +170,9 @@ pub struct ReplayConnection {
     records: Vec<CaptureRecord>,
     subscribed: BTreeSet<Uuid>,
     writes: Arc<Mutex<Vec<RecordedWrite>>>,
+    spi_pages: Arc<BTreeMap<u32, Vec<u8>>>,
+    keep_open: bool,
+    spi_tx: Option<mpsc::UnboundedSender<NotificationPacket>>,
     connected: bool,
 }
 
@@ -161,6 +197,12 @@ impl BleConnection for ReplayConnection {
         chars
             .entry(COMMAND_WRITE)
             .or_insert(CharProperties::WRITE | CharProperties::WRITE_WITHOUT_RESPONSE);
+        if !self.spi_pages.is_empty() {
+            chars
+                .entry(COMMAND_RESPONSE)
+                .and_modify(|existing| *existing |= CharProperties::NOTIFY)
+                .or_insert(CharProperties::NOTIFY);
+        }
 
         let characteristics = chars
             .into_iter()
@@ -208,7 +250,18 @@ impl BleConnection for ReplayConnection {
             });
         }
 
-        Ok(Box::pin(stream::iter(packets)))
+        if !self.keep_open && self.spi_pages.is_empty() {
+            Ok(Box::pin(stream::iter(packets)))
+        } else {
+            let (tx, rx) = mpsc::unbounded_channel();
+            for pkt in packets {
+                let _ = tx.send(pkt);
+            }
+            self.spi_tx = Some(tx);
+            Ok(Box::pin(stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|pkt| (pkt, rx))
+            })))
+        }
     }
 
     async fn write(
@@ -228,11 +281,36 @@ impl BleConnection for ReplayConnection {
                 data: data.to_vec(),
                 mode,
             });
+
+        if !self.spi_pages.is_empty()
+            && char_uuid == COMMAND_WRITE
+            && data.len() >= 16
+            && data[0] == 0x02
+            && data[1] == 0x91
+            && data[3] == 0x04
+        {
+            let req_len = data[8];
+            let addr = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+            if let (Some(tx), Some(page)) = (self.spi_tx.as_ref(), self.spi_pages.get(&addr)) {
+                let mut payload = Vec::with_capacity(16 + req_len as usize);
+                payload.extend_from_slice(&[0x02, 0x01, 0x01, 0x04, 0x10, 0x78, 0x00, 0x00]);
+                payload.extend_from_slice(&(req_len as u32).to_le_bytes());
+                payload.extend_from_slice(&addr.to_le_bytes());
+                for i in 0..req_len as usize {
+                    payload.push(page.get(i).copied().unwrap_or(0xFF));
+                }
+                let _ = tx.send(NotificationPacket {
+                    characteristic: COMMAND_RESPONSE,
+                    payload,
+                });
+            }
+        }
         Ok(())
     }
 
     async fn disconnect(&mut self) -> Result<(), Joy2Error> {
         self.connected = false;
+        self.spi_tx = None;
         Ok(())
     }
 }

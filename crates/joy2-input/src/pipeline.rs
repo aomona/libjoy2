@@ -262,6 +262,33 @@ impl InputPipeline {
         }
     }
 
+    /// Updates calibration bounds for the specified stick if supported by this controller.
+    pub fn set_stick_calibration(
+        &mut self,
+        side: StickSide,
+        calibration: StickCalibration,
+    ) -> bool {
+        let target = match side {
+            StickSide::Left => self.left_stick.as_mut(),
+            StickSide::Right => self.right_stick.as_mut(),
+        };
+        if let Some(proc) = target {
+            proc.set_calibration(calibration);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the active [`StickCalibration`] for `side`, if supported.
+    #[must_use]
+    pub fn stick_calibration(&self, side: StickSide) -> Option<StickCalibration> {
+        match side {
+            StickSide::Left => self.left_stick.as_ref().map(StickProcessor::calibration),
+            StickSide::Right => self.right_stick.as_ref().map(StickProcessor::calibration),
+        }
+    }
+
     /// Advances idle gesture timers (long press, auto-repeat, double-tap expiration) at `now_us`.
     pub fn tick(&mut self, now_us: u64) -> Vec<InputEvent> {
         self.gestures
@@ -559,5 +586,30 @@ mod tests {
         )));
         assert!(!pipe.snapshot().mouse.unwrap().on_surface);
         assert!(pipe.snapshot().imu.is_none());
+    }
+
+    #[test]
+    fn applying_factory_stick_calibration_centers_idle_reading() {
+        let mut pipe = InputPipeline::new(DeviceKind::JoyCon2Left, InputPipelineConfig::default());
+        let factory = joy2_protocol::FactoryStickCalibration {
+            center: StickRaw { x: 1958, y: 2127 },
+            max_delta: StickRaw { x: 1278, y: 1215 },
+            min_delta: StickRaw { x: 1160, y: 1216 },
+        };
+
+        assert!(pipe.set_stick_calibration(StickSide::Left, factory.into()));
+        assert!(!pipe.set_stick_calibration(StickSide::Right, factory.into()));
+
+        let cal = pipe.stick_calibration(StickSide::Left).unwrap();
+        assert_eq!(cal.center_x, 1958);
+        assert_eq!(cal.min_x, 798);
+        assert_eq!(cal.max_x, 3236);
+
+        let report = make_report(Buttons::empty(), Some(StickRaw { x: 1957, y: 2136 }));
+        let _ = pipe.process_report(10_000, &report);
+        let stick = pipe.snapshot().left_stick.unwrap();
+        assert_eq!(stick.normalized.x, 0.0);
+        assert_eq!(stick.normalized.y, 0.0);
+        assert_eq!(pipe.snapshot().left_dir8, Some(Direction8::Neutral));
     }
 }

@@ -36,6 +36,8 @@ pub enum ProtocolError {
     PayloadTooShort { expected: usize, actual: usize },
     #[error("invalid hex payload in capture record: {0}")]
     InvalidHex(String),
+    #[error("unexpected command response header (cmd={cmd:#04x}, dir={dir:#04x}, subcmd={subcmd:#04x})")]
+    UnexpectedResponseHeader { cmd: u8, dir: u8, subcmd: u8 },
     #[error("unsupported or unknown device kind for input decoding: {0}")]
     UnsupportedDeviceKind(DeviceKind),
 }

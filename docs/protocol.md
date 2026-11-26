@@ -22,7 +22,7 @@ Switch 2 コントローラーの BLE プロトコルは公式公開されてお
 | **BLE Manufacturer Company ID** | `0x0553` (`1363`) | 実機アドバタイズの Manufacturer Data キー |
 | **Joy-Con 2 (R) PID** | `0x2066` | 実機 `mfg_data`: `010003 7e05 6620 ...`（`local_name = "Joy-Con 2 (R)"`） |
 | **Joy-Con 2 (L) PID** | `0x2067` | 実機 `mfg_data`: `010003 7e05 6720 ...`（`local_name = "Joy-Con 2 (L)"`） |
-| **Pro Controller 2 PID** | `0x2069` | `[コミュニティ知見・scan時実機確認予定]` |
+| **Pro Controller 2 PID** | `0x2069` | **`[実機検証済み]`** SPI Flash `0x00013000` 実機読み出しで `0x057E / 0x2069` を確定 |
 | **標準 HOGP (`0x1812`)** | 非採用 | 標準 HID over GATT ではなく、ベンダー固有 GATT サービスを使用 |
 
 > **実機確認済み（`0x0553` Manufacturer Data 構造）**: Switch 2 では初代 Switch と異なり **L/R の PID が逆順（`0x2066`=R, `0x2067`=L）** となっている。24 バイトの `0x0553` ペイロードではオフセット `0x03..=0x04` に Vendor ID（`7e 05` = `0x057E` LE）、`0x05..=0x06` に Product ID（`66 20` / `67 20` LE）が格納される。
@@ -43,11 +43,15 @@ Switch 2 コントローラーの BLE プロトコルは公式公開されてお
 | **Joy-Con 2 (R) Input** | `0x08` | `d5a9e01e-2ffc-4cca-b20c-8b67142bf442` | **`[実機検証済み]`** | 63 bytes、約 33.3 Hz 通知 |
 | **Pro Controller 2 Input** | `0x09` | `7492866c-ec3e-4619-8258-32755ffcc0f8` | **`[実機検証済み]`** | 63 bytes、約 33.3 Hz 通知 |
 
-### 3.3 Command & Output Characteristics（WriteWithoutResponse 等）
+### 3.3 Command & Output Characteristics（WriteWithoutResponse / Response Notify）
 
-| 対象 | Characteristic UUID | 書き込み方式（想定） | 用途 |
+| 対象 | Characteristic UUID | プロパティ / ステータス | 用途 |
 |---|---|---|---|
-| **Command Channel** | `649d4ac9-8eb7-4e6c-af44-1ea54fe5f005` | `WriteWithoutResponse` | 機能マスク設定・センサー有効化等 |
+| **Command Channel** | `649d4ac9-8eb7-4e6c-af44-1ea54fe5f005` | `WriteWithoutResponse` **`[実機検証済み]`** | 機能マスク設定・LED・ハプティック・SPI 読み出し等 |
+| **Command Response** | `c765a961-d9d8-4d36-a20a-5315b111836a` | `Notify` **`[実機検証済み (全3機種)]`** | コマンド応答 / SPI Flash 読み出し応答 (`0x02 0x01 0x01 0x04`) |
+| **Large Command Write** | `4147423d-fdae-4df7-a4f7-d23e5df59f8d` | `WriteWithoutResponse` `[コミュニティ知見・GATT確認済み]` | 大容量コマンド / FW 更新チャネル |
+| **Joy-Con 2 (L) Output** | `ce49a830-dced-48ae-931e-c8cf88aadbea` | `WriteWithoutResponse` `[コミュニティ知見・GATT確認済み]` | HD 振動 2 ＋ コマンド送信 |
+| **Joy-Con 2 (L) Rumble** | `289326cb-a471-485d-a8f4-240c14f18241` | `WriteWithoutResponse` `[コミュニティ知見・GATT確認済み]` | HD 振動 2 専用出力 |
 | **Joy-Con 2 (R) Output** | `65a724b3-f1e7-4a61-8078-a342376b27ff` | `WriteWithoutResponse` | HD 振動 2 ＋ コマンド送信（LED 等） |
 | **Pro Controller 2 Output** | `3dacbc7e-6955-40b5-8eaf-6f9809e8b379` | `WriteWithoutResponse` | HD 振動 2 ＋ コマンド送信（LED 等） |
 | **NSO GameCube Output** | `af95885e-44b3-4a24-9cf0-483cc129469a` | `WriteWithoutResponse` | HD 振動 2 ＋ コマンド送信 |
@@ -207,9 +211,34 @@ let y: u16 = ((b1 as u16) >> 4) | ((b2 as u16) << 4);
 
 | コマンド | 長さ | バイト列（`649d4ac9-...`, `WriteWithoutResponse`） | ステータス / 備考 |
 |---|---|---|---|
-| **Player LED** | 16B | `09 91 01 07 00 08 00 00 <led_mask> 00 00 00 00 00 00 00` | **`[実機検証済み]`** ビット `0..=3` で LED1〜4 点灯（JC2 L/R で実機点灯確認済み） |
-| **Haptic Preset** | 12B | `0A 91 01 02 00 04 00 00 <sample_id> 00 00 00` | **`[実機検証済み]`** 内蔵 HD 振動 2 プリセット再生（`0x03` を JC2 L/R 実機で確認済み） |
-| **SPI Flash Read** | 16B | `02 91 01 04 00 08 00 00 <len> 7E 00 00 <addr_u32_le>` | `[コミュニティ知見・要実機検証]` 工場出荷 IMU 校正データ (`0x000130A8`) 等（応答 Characteristic UUID は実機要確認） |
+| **Player LED** | 16B | `09 91 01 07 00 08 00 00 <led_mask> 00 00 00 00 00 00 00` | **`[実機検証済み]`** ビット `0..=3` で LED1〜4 点灯・点滅（JC2 L/R 実機確認済み） |
+| **Haptic Preset** | 12B | `0A 91 01 02 00 04 00 00 <sample_id> 00 00 00` | **`[実機検証済み]`** 内蔵 HD 振動 2 プリセット再生（`0x03` 及び高レベルパターン再生） |
+| **SPI Flash Read** | 16B | `02 91 01 04 00 08 00 00 <len> 7E 00 00 <addr_u32_le>` | **`[実機検証済み (全3機種)]`** 工場出荷デバイス情報 (`0x00013000`)・スティック校正 (`0x000130A8` / `0x000130E8`) 等、`c765a961-...` で応答通知 |
+
+#### 5.2.1 SPI Flash 応答フレーム＆工場出荷データ構造 `[実機検証済み (全3機種)]`
+
+`c765a961-d9d8-4d36-a20a-5315b111836a` (`COMMAND_RESPONSE`) へ返る応答パケット（長さ `16 + <len>` bytes）：
+
+- **応答ヘッダ (`0x00..=0x0F`, 16 bytes)**:
+  - `0x00..=0x03`: `02 01 01 04`（コマンド `0x02` / 応答 `0x01` / BLE `0x01` / サブコマンド `0x04`）
+  - `0x04..=0x07`: ステータスヘッダ（実測 `10 78 00 00`）
+  - `0x08..=0x0B`: 要求長 (`u32 LE`)
+  - `0x0C..=0x0F`: 読み出し元 SPI アドレス (`u32 LE`)
+- **`0x00013000` Factory Device Info**:
+  - `+0x02..=0x11` (16B): ASCII シリアル番号（例: `"HBW00000000001"` / `"HCW00000000001"` / `"HEJ00000000001"`、終端 `0x00` / `0xFF`）
+  - `+0x12..=0x13`: Vendor ID (`u16 LE`, `0x057E`) / `+0x14..=0x15`: Product ID (`u16 LE`)
+  - `+0x16..=0x18`: ハードウェアフラグ (3 bytes)
+  - `+0x19..=0x1B`: Body RGB / `+0x1C..=0x1E`: Button RGB / `+0x1F..=0x21`: Accent RGB / `+0x22..=0x24`: Secondary RGB
+
+| 機種 | VID / PID | HW Flags | Body / Button / Accent / Secondary RGB | スティック校正 SPI アドレス |
+|---|---|---|---|---|
+| **Joy-Con 2 (L)** | `0x057E / 0x2067` | `[01, 08, 02]` | `#323232` / `#AAAAAA` / `#9BE1E6` / `#323232` | Left: `0x000130A8` |
+| **Joy-Con 2 (R)** | `0x057E / 0x2066` | `[01, 08, 02]` | `#323232` / `#AAAAAA` / `#FF8C5F` / `#323232` | Right: `0x000130A8` (or `0x000130E8`) |
+| **Pro Controller 2** | `0x057E / 0x2069` | `[01, 06, 01]` | `#232323` / `#A0A0A0` / `#E6E6E6` / `#323232` | Left: `0x000130A8` / Right: `0x000130E8` |
+
+- **`0x000130A8` (Primary) / `0x000130E8` (Secondary) Factory Stick Calibration (9 bytes)**:
+  - 各 3 バイトを `unpack_stick_12bit` で展開：`[0..3]=Center(X,Y)`, `[3..6]=MaxDelta(X,Y)`, `[6..9]=MinDelta(X,Y)`
+  - 未使用領域は `0xFF` 埋め
 
 ### 5.3 Output Report 構造（HD 振動 2 連続波形）`[コミュニティ知見・要実機検証]`
 
@@ -228,6 +257,11 @@ let y: u16 = ((b1 as u16) >> 4) | ((b2 as u16) << 4);
 - **対策方針**:
   - 自動再接続の最小リトライ間隔を `1,000 ms` 以上とし、指数バックオフ（例：`1s -> 2s -> 4s -> 8s -> 15s`、最大リトライ回数制限あり）を採用する。
   - ユーザーによる明示的な再スキャン／接続ボタン連打時もクールダウン状態のエラー（`Joy2Error::ConnectionCooldown`）を返せるよう接続試行履歴を保持する。
+
+### 5.5 BLE スリープ・切断ライフサイクル
+
+- 初代 Switch（Bluetooth Classic HID の `0x08` Shipping Mode サブコマンド）とは異なり、Switch 2 コントローラーの BLE プロトコルには確認済みの `0x91` ソフトウェア電源オフコマンドは存在しない。
+- `libjoy2` の `sleep_and_disconnect()` は、アクティブなハプティクスシーケンスの停止・プレイヤー LED の消灯（`0x09 0x91` mask `0x00`）・入力フェイルセーフのフラッシュを実施した上で BLE GATT リンクを正常クローズし、コントローラーをハードウェア側のアイドルスリープ状態へ安全に移行させる。
 
 ---
 
@@ -273,5 +307,6 @@ Step 1-1 で `joy2-cli` をビルドした直後、以下の順で **Joy-Con 2 (
 - [x] Feature Enable コマンド (`0C 91 ... FF`) 送信と IMU / センサーアクティブフラグ (`0x30` → `0x38`) の確認（全 3 機種）
 - [x] 40-byte (`0x28` = 320-bit) パックド IMU ブロック構造（`timestamp_ms`, `delta_ms` 計 1,037/1,037 一致, 3 サンプル加速度・2 サンプル角速度）確定
 - [x] Joy-Con 2 (L) / (R) 光学マウス（`0x09..=0x0D` 5B、接地・宙浮き閾値 `0x40`、L の IMU オフセット `0x0E`/`0x0F`・R の NFC 1B 差分）確定
-- [x] `joy2-cli monitor` ライブ実機確認（JC2 L/R 光学マウス・1D スライダー・IMU・`0x09 0x91` Player LED `0x01`・`0x0A 0x91` Haptic Preset `0x03`）完了
-- [ ] **Step 2-2**: GATT ダンプテキスト確認による Joy-Con 2 (L) Output Characteristic UUID 確定 & `--subscribe-all --spi-read` による `0x02 0x91` SPI Flash 応答 Characteristic 確認 & 90° 回転によるジャイロ `dps/LSB` 最終確認
+- [x] `joy2-cli monitor` ライブ実機確認（JC2 L/R 光学マウス・1D スライダー・IMU・`0x09 0x91` Player LED `0x01`・`0x0A 0x91` Haptic Preset `0x03`・`--factory-cal`）完了
+- [x] 全 3 機種での `c765a961-...` 経由 `0x02 0x91` SPI Flash 応答（`0x00013000` シリアル/VID・PID/RGB色、`0x000130A8` / `0x000130E8` 工場スティック校正、`joy2-cli info`）実機検証完了
+- [ ] **追加検証余地**: 生 5-byte LRA 連続波形 (`OUTPUT_*` / `RUMBLE_JOYCON2_L`) エンコーディング解析、90° 回転ベンチマークによるジャイロ `dps/LSB` 最終確認

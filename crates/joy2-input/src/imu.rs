@@ -209,6 +209,16 @@ pub struct EulerAngles {
     pub yaw_deg: f32,
 }
 
+/// Body rotation axis tracked by [`ImuGestureKind::TwistDial`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ImuTwistAxis {
+    #[default]
+    Roll,
+    Pitch,
+    Yaw,
+}
+
 /// Configuration for [`ImuProcessor`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -225,6 +235,11 @@ pub struct ImuConfig {
     pub tilt_hysteresis_deg: f32,
     pub shake_threshold_g: f32,
     pub shake_cooldown_ms: u64,
+    /// Emit discrete [`ImuGestureKind::TwistDial`] notches when rotating the controller around [`ImuConfig::twist_axis`].
+    pub enable_twist_dial: bool,
+    pub twist_axis: ImuTwistAxis,
+    pub twist_step_deg: f32,
+    pub twist_deadzone_dps: f32,
 }
 
 impl Default for ImuConfig {
@@ -241,6 +256,10 @@ impl Default for ImuConfig {
             tilt_hysteresis_deg: 8.0,
             shake_threshold_g: 2.2,
             shake_cooldown_ms: 300,
+            enable_twist_dial: false,
+            twist_axis: ImuTwistAxis::Roll,
+            twist_step_deg: 15.0,
+            twist_deadzone_dps: 12.0,
         }
     }
 }
@@ -271,6 +290,11 @@ pub enum ImuGestureKind {
     },
     ShakeDetected {
         peak_g: f32,
+    },
+    TwistDial {
+        axis: ImuTwistAxis,
+        delta_deg: f32,
+        steps: i32,
     },
 }
 
@@ -312,6 +336,7 @@ pub struct ImuProcessor {
     reference_orientation: Quaternion,
     gyro_bias_dps: Vec3,
     current_tilt: ImuTiltDirection,
+    twist_remainder_deg: f32,
     last_timestamp_us: Option<u64>,
     last_shake_us: Option<u64>,
     state: Option<ImuState>,
@@ -327,6 +352,7 @@ impl ImuProcessor {
             reference_orientation: Quaternion::IDENTITY,
             gyro_bias_dps: Vec3::ZERO,
             current_tilt: ImuTiltDirection::Neutral,
+            twist_remainder_deg: 0.0,
             last_timestamp_us: None,
             last_shake_us: None,
             state: None,
@@ -342,6 +368,7 @@ impl ImuProcessor {
             state.tilt = ImuTiltDirection::Neutral;
         }
         self.current_tilt = ImuTiltDirection::Neutral;
+        self.twist_remainder_deg = 0.0;
     }
 
     /// Resets transient attitude and timing state (e.g., upon controller disconnection).
@@ -350,6 +377,7 @@ impl ImuProcessor {
         self.raw_orientation = Quaternion::IDENTITY;
         self.reference_orientation = Quaternion::IDENTITY;
         self.current_tilt = ImuTiltDirection::Neutral;
+        self.twist_remainder_deg = 0.0;
         self.last_timestamp_us = None;
         self.last_shake_us = None;
         self.state = None;
@@ -470,6 +498,31 @@ impl ImuProcessor {
                 kind: ImuGestureKind::ShakeDetected { peak_g },
                 timestamp_us: now_us,
             });
+        }
+
+        if self.config.enable_twist_dial {
+            let rate_dps = match self.config.twist_axis {
+                ImuTwistAxis::Roll => gyro_dps.x,
+                ImuTwistAxis::Pitch => gyro_dps.y,
+                ImuTwistAxis::Yaw => gyro_dps.z,
+            };
+            if rate_dps.abs() >= self.config.twist_deadzone_dps.max(0.0) {
+                self.twist_remainder_deg += rate_dps * dt_s;
+                let step = self.config.twist_step_deg.max(1.0);
+                let steps = (self.twist_remainder_deg / step).trunc() as i32;
+                if steps != 0 {
+                    let emitted_deg = (steps as f32) * step;
+                    self.twist_remainder_deg -= emitted_deg;
+                    gestures.push(ImuGestureEvent {
+                        kind: ImuGestureKind::TwistDial {
+                            axis: self.config.twist_axis,
+                            delta_deg: emitted_deg,
+                            steps,
+                        },
+                        timestamp_us: now_us,
+                    });
+                }
+            }
         }
 
         let state = ImuState {
@@ -750,5 +803,77 @@ mod tests {
                 current: ImuTiltDirection::Backward,
             }
         ));
+    }
+
+    #[test]
+    fn twist_dial_emits_steps_and_ignores_deadzone() {
+        let mut proc = ImuProcessor::new(ImuConfig {
+            auto_calibrate_gyro_bias: false,
+            enable_twist_dial: true,
+            twist_axis: ImuTwistAxis::Roll,
+            twist_step_deg: 15.0,
+            twist_deadzone_dps: 12.0,
+            ..Default::default()
+        });
+
+        // 10 dps is below the 12 dps deadzone -> never accumulates or emits steps.
+        let slow_lsb = (10.0 / DEFAULT_GYRO_DPS_PER_LSB).round() as i16;
+        for i in 0..40u64 {
+            let out = proc.process(
+                i * 25_000,
+                make_motion(i as u16 * 25, 25, [0, 0, 4096], [slow_lsb, 0, 0]),
+            );
+            assert!(!out
+                .gestures
+                .iter()
+                .any(|g| matches!(g.kind, ImuGestureKind::TwistDial { .. })));
+        }
+
+        // +125 dps over 10 * 25ms = 31.25 deg -> 2 positive steps (30.0 deg total).
+        let fast_pos = (125.0 / DEFAULT_GYRO_DPS_PER_LSB).round() as i16;
+        let mut pos_steps = 0i32;
+        for i in 0..10u64 {
+            let out = proc.process(
+                (40 + i) * 25_000,
+                make_motion((40 + i) as u16 * 25, 25, [0, 0, 4096], [fast_pos, 0, 0]),
+            );
+            for g in out.gestures {
+                if let ImuGestureKind::TwistDial {
+                    axis,
+                    steps,
+                    delta_deg,
+                } = g.kind
+                {
+                    assert_eq!(axis, ImuTwistAxis::Roll);
+                    assert!(delta_deg > 0.0);
+                    pos_steps += steps;
+                }
+            }
+        }
+        assert_eq!(pos_steps, 2);
+
+        // Partial accumulation cleared by recenter(), then negative twist emits -2 steps.
+        proc.recenter();
+        let fast_neg = (-125.0 / DEFAULT_GYRO_DPS_PER_LSB).round() as i16;
+        let mut neg_steps = 0i32;
+        for i in 0..10u64 {
+            let out = proc.process(
+                (50 + i) * 25_000,
+                make_motion((50 + i) as u16 * 25, 25, [0, 0, 4096], [fast_neg, 0, 0]),
+            );
+            for g in out.gestures {
+                if let ImuGestureKind::TwistDial {
+                    axis,
+                    steps,
+                    delta_deg,
+                } = g.kind
+                {
+                    assert_eq!(axis, ImuTwistAxis::Roll);
+                    assert!(delta_deg < 0.0);
+                    neg_steps += steps;
+                }
+            }
+        }
+        assert_eq!(neg_steps, -2);
     }
 }

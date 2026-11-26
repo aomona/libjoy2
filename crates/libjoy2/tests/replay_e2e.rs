@@ -1,11 +1,14 @@
 use joy2_protocol::MotionBlockRaw;
-use joy2_protocol::uuid::{COMMAND_WRITE, INPUT_JOYCON2_L, INPUT_JOYCON2_R};
-use joy2_protocol::{CaptureDirection, CaptureRecord};
+use joy2_protocol::uuid::{COMMAND_WRITE, INPUT_JOYCON2_L, INPUT_JOYCON2_R, OUTPUT_JOYCON2_L};
+use joy2_protocol::{
+    CaptureDirection, CaptureRecord, SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL,
+};
 use libjoy2::transport::mock::ReplayTransport;
 use libjoy2::{
     Button, ButtonGestureKind, Buttons, ChordMode, ChordRule, ConnectionState, ControllerConfig,
-    ControllerEvent, DeviceKind, Direction8, FeatureMask, InputEvent, Joy2Manager, MouseAxisLock,
-    MouseConfig, MouseSliderAxis, Orientation, StickSide,
+    ControllerEvent, ControllerProfile, DeviceKind, Direction8, FeatureMask, HapticPattern,
+    HapticPreset, HapticSafetyConfig, InputEvent, Joy2Manager, MouseAxisLock, MouseConfig,
+    MouseSliderAxis, Orientation, PlayerLedMask, PlayerLedPattern, StickCalibration, StickSide,
 };
 use std::time::Duration;
 
@@ -402,4 +405,200 @@ async fn replays_real_jc2l_and_jc2r_mouse_fixtures_end_to_end() {
         assert!(saw_normal_dt, "{id}: expected normal 28-30ms delta");
         assert!(saw_dropped_dt, "{id}: expected dropped 57-58ms delta");
     }
+}
+
+#[tokio::test]
+async fn reads_spi_flash_factory_info_and_applies_stick_calibration() {
+    let mut idle_jc2l = [0u8; 63];
+    idle_jc2l[0] = 5;
+    idle_jc2l[1] = 0x0c;
+    // Matches live idle reading (1957, 2136) near factory center (1958, 2127).
+    idle_jc2l[5..8].copy_from_slice(&[0xa5, 0x87, 0x85]);
+
+    let records = vec![CaptureRecord::new(
+        1_000,
+        DeviceKind::JoyCon2Left,
+        CaptureDirection::Rx,
+        INPUT_JOYCON2_L,
+        &idle_jc2l,
+        None,
+    )];
+
+    // Anonymized JC2(L) 0x13000 block (serial = HBW00000000001) + real stick cal a6f784fef44b88044c.
+    let info_page = decode_hex(
+        "0100484257303030303030303030303100007e056720010802323232aaaaaa9be1e6323232",
+    );
+    let stick_cal_page = decode_hex("a6f784fef44b88044c");
+
+    let transport = ReplayTransport::from_records("jc2l-spi-e2e", records).with_spi_flash_pages([
+        (SPI_ADDR_FACTORY_DEVICE_INFO, info_page),
+        (SPI_ADDR_PRIMARY_STICK_CAL, stick_cal_page),
+    ]);
+    let manager =
+        Joy2Manager::with_transport(transport.clone()).with_min_connect_cooldown(Duration::ZERO);
+    let devices = manager.scan(Duration::from_secs(1)).await.unwrap();
+    let controller = manager
+        .connect(&devices[0].id, ControllerConfig::default())
+        .await
+        .unwrap();
+
+    let info = controller.read_factory_info().await.unwrap();
+    assert_eq!(info.serial_number, "HBW00000000001");
+    assert_eq!(info.vendor_id, 0x057E);
+    assert_eq!(info.product_id, 0x2067);
+    assert_eq!(info.body_color.unwrap().to_string(), "#323232");
+    assert_eq!(info.button_color.unwrap().to_string(), "#AAAAAA");
+    assert_eq!(info.accent_color.unwrap().to_string(), "#9BE1E6");
+
+    let applied = controller.apply_factory_stick_calibration().await.unwrap();
+    assert_eq!(
+        applied.left,
+        Some(StickCalibration {
+            center_x: 1958,
+            center_y: 2127,
+            min_x: 798,
+            max_x: 3236,
+            min_y: 911,
+            max_y: 3342,
+        })
+    );
+    assert_eq!(applied.right, None);
+
+    // Send a 17-byte output report to verify Joy-Con 2 (L) Output UUID routing.
+    controller.send_output_report(vec![0x00; 17]).await.unwrap();
+    let writes = transport.recorded_writes();
+    assert_eq!(writes.last().unwrap().characteristic, OUTPUT_JOYCON2_L);
+
+    controller.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn haptic_pattern_led_blink_profile_and_sleep_disconnect_work_end_to_end() {
+    let mut idle_jc2l = [0u8; 63];
+    idle_jc2l[0] = 5;
+    idle_jc2l[1] = 0x0c;
+    idle_jc2l[5..8].copy_from_slice(&[0xa5, 0x87, 0x85]);
+
+    let records = vec![CaptureRecord::new(
+        1_000,
+        DeviceKind::JoyCon2Left,
+        CaptureDirection::Rx,
+        INPUT_JOYCON2_L,
+        &idle_jc2l,
+        None,
+    )];
+
+    let info_page = decode_hex(
+        "0100484257303030303030303030303100007e056720010802323232aaaaaa9be1e6323232",
+    );
+    let stick_cal_page = decode_hex("a6f784fef44b88044c");
+
+    let transport = ReplayTransport::from_records("jc2l-phase2-e2e", records)
+        .with_spi_flash_pages([
+            (SPI_ADDR_FACTORY_DEVICE_INFO, info_page),
+            (SPI_ADDR_PRIMARY_STICK_CAL, stick_cal_page),
+        ])
+        .with_keep_open(true);
+    let manager =
+        Joy2Manager::with_transport(transport.clone()).with_min_connect_cooldown(Duration::ZERO);
+    let devices = manager.scan(Duration::from_secs(1)).await.unwrap();
+
+    let cfg = ControllerConfig::default().with_haptic_safety(HapticSafetyConfig {
+        max_pulses: 4,
+        min_pulse_interval: Duration::from_millis(20),
+        max_sequence_duration: Duration::from_secs(1),
+    });
+    let controller = manager.connect(&devices[0].id, cfg).await.unwrap();
+
+    // DoubleTap schedules two Connect (0x03) preset writes separated by 30ms.
+    controller
+        .play_haptic_pattern(HapticPattern::DoubleTap {
+            preset: HapticPreset::Connect,
+            gap: Duration::from_millis(30),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let haptic_count_after_double = transport
+        .recorded_writes()
+        .iter()
+        .filter(|w| w.characteristic == COMMAND_WRITE && w.data.starts_with(&[0x0A, 0x91]))
+        .count();
+    assert_eq!(haptic_count_after_double, 2);
+
+    // Burst followed immediately by stop_haptics() fires only pulse #0 and cancels remaining pulses.
+    controller
+        .play_haptic_pattern(HapticPattern::Burst {
+            preset: HapticPreset::Connect,
+            count: 4,
+            interval: Duration::from_millis(40),
+        })
+        .await
+        .unwrap();
+    controller.stop_haptics().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let haptic_count_after_stop = transport
+        .recorded_writes()
+        .iter()
+        .filter(|w| w.characteristic == COMMAND_WRITE && w.data.starts_with(&[0x0A, 0x91]))
+        .count();
+    assert_eq!(haptic_count_after_stop, 3);
+
+    // Blink LED pattern toggles between LED_1 (0x01) and empty (0x00).
+    controller
+        .set_player_led_pattern(PlayerLedPattern::Blink {
+            mask: PlayerLedMask::LED_1,
+            off_mask: PlayerLedMask::empty(),
+            interval: Duration::from_millis(100),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let led_masks: Vec<u8> = transport
+        .recorded_writes()
+        .iter()
+        .filter(|w| {
+            w.characteristic == COMMAND_WRITE && w.data.starts_with(&[0x09, 0x91]) && w.data.len() >= 9
+        })
+        .map(|w| w.data[8])
+        .collect();
+    assert!(led_masks.contains(&0x01));
+    assert!(led_masks.contains(&0x00));
+
+    // Apply factory calibration, export profile, round-trip JSON, and reconstruct ControllerConfig.
+    let _ = controller.apply_factory_stick_calibration().await.unwrap();
+    let profile = controller.export_profile(true).await.unwrap();
+    assert_eq!(
+        profile.factory_info.as_ref().unwrap().serial_number,
+        "HBW00000000001"
+    );
+    assert_eq!(
+        profile.left_calibration,
+        Some(StickCalibration {
+            center_x: 1958,
+            center_y: 2127,
+            min_x: 798,
+            max_x: 3236,
+            min_y: 911,
+            max_y: 3342,
+        })
+    );
+    let json = profile.to_json_pretty().unwrap();
+    let decoded = ControllerProfile::from_json(&json).unwrap();
+    assert_eq!(decoded, profile);
+    assert_eq!(
+        decoded.to_controller_config().input.left_calibration,
+        profile.left_calibration.unwrap()
+    );
+
+    // sleep_and_disconnect() clears LEDs (0x00) and transitions controller to Disconnected.
+    controller.sleep_and_disconnect().await.unwrap();
+    assert_eq!(
+        controller.snapshot().connection_state,
+        ConnectionState::Disconnected
+    );
+    assert_eq!(
+        transport.recorded_writes().last().unwrap().data,
+        joy2_protocol::build_set_player_leds(0x00)
+    );
 }

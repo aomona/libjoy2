@@ -535,6 +535,7 @@ dependencies = [
  "joy2-input",
  "joy2-protocol",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tracing",

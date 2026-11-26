@@ -19,11 +19,13 @@ pub use gesture::{
 };
 pub use imu::{
     ACCEL_LSB_PER_G, DEFAULT_GYRO_DPS_PER_LSB, EulerAngles, ImuConfig, ImuGestureEvent,
-    ImuGestureKind, ImuProcessOutput, ImuProcessor, ImuState, ImuTiltDirection, Quaternion, Vec3,
+    ImuGestureKind, ImuProcessOutput, ImuProcessor, ImuState, ImuTiltDirection, ImuTwistAxis,
+    Quaternion, Vec3,
 };
 pub use joy2_protocol::{
     Button, Buttons, Capabilities, DEFAULT_MOUSE_LIFT_THRESHOLD, DecodedInputReport, DeviceKind,
-    ImuSampleRaw, MotionBlockRaw, MouseRaw, Orientation, PowerInfo, StickRaw, StickSide,
+    FactoryDeviceInfo, FactoryStickCalibration, ImuSampleRaw, MotionBlockRaw, MouseRaw,
+    Orientation, PowerInfo, RgbColor, SpiFlashResponse, StickRaw, StickSide,
 };
 pub use mouse::{
     MouseAxisLock, MouseConfig, MouseEvent, MouseProcessOutput, MouseProcessor, MouseSliderAxis,

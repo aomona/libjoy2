@@ -23,6 +23,8 @@ pub enum Joy2Error {
     ProtocolDecode { report_id: u8, reason: String },
     #[error("feature not supported by this controller: {0}")]
     UnsupportedCapability(&'static str),
+    #[error("request timed out: {0}")]
+    Timeout(String),
     #[error("transport error: {0}")]
     Transport(String),
 }

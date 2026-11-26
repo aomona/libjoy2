@@ -9,8 +9,8 @@ use crate::transport::{
 };
 use joy2_protocol::DeviceKind;
 use joy2_protocol::uuid::{
-    COMMAND_WRITE, PRIMARY_SERVICE, infer_kind_from_characteristics, input_uuid_for,
-    is_known_input_uuid,
+    COMMAND_RESPONSE, COMMAND_WRITE, PRIMARY_SERVICE, infer_kind_from_characteristics,
+    input_uuid_for, is_known_input_uuid,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -149,6 +149,17 @@ impl<T: Transport> Joy2Manager<T> {
             })?;
             conn.subscribe(input_uuid).await?;
 
+            let has_command_response =
+                if let Some(ch) = profile.find_characteristic(COMMAND_RESPONSE)
+                    && (ch.properties.contains(CharProperties::NOTIFY)
+                        || ch.properties.contains(CharProperties::INDICATE))
+                {
+                    conn.subscribe(COMMAND_RESPONSE).await?;
+                    true
+                } else {
+                    false
+                };
+
             if let Some(mask) = config.feature_mask {
                 if profile.find_characteristic(COMMAND_WRITE).is_none() {
                     return Err(Joy2Error::HandshakeFailed(format!(
@@ -163,11 +174,11 @@ impl<T: Transport> Joy2Manager<T> {
                 .await?;
             }
 
-            Ok::<_, Joy2Error>((kind, input_uuid))
+            Ok::<_, Joy2Error>((kind, input_uuid, has_command_response))
         }
         .await;
 
-        let (kind, input_uuid) = match init {
+        let (kind, input_uuid, has_command_response) = match init {
             Ok(v) => v,
             Err(err) => {
                 let _ = conn.disconnect().await;
@@ -199,6 +210,7 @@ impl<T: Transport> Joy2Manager<T> {
             id.clone(),
             kind,
             input_uuid,
+            has_command_response,
             conn,
             config,
             reconnect_fn,

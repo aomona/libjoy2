@@ -21,6 +21,18 @@ pub const INPUT_PROCON2: Uuid = uuid!("7492866c-ec3e-4619-8258-32755ffcc0f8");
 /// Command write characteristic (`WriteWithoutResponse`).
 pub const COMMAND_WRITE: Uuid = uuid!("649d4ac9-8eb7-4e6c-af44-1ea54fe5f005");
 
+/// Command / SPI flash response notification characteristic (`Notify`, verified on JC2(L)).
+pub const COMMAND_RESPONSE: Uuid = uuid!("c765a961-d9d8-4d36-a20a-5315b111836a");
+
+/// Large command / OTA transfer characteristic (`WriteWithoutResponse`).
+pub const LARGE_COMMAND_WRITE: Uuid = uuid!("4147423d-fdae-4df7-a4f7-d23e5df59f8d");
+
+/// Output (HD Rumble 2 + command) characteristic for Joy-Con 2 (L) (`WriteWithoutResponse`).
+pub const OUTPUT_JOYCON2_L: Uuid = uuid!("ce49a830-dced-48ae-931e-c8cf88aadbea");
+
+/// Dedicated vibration output characteristic for Joy-Con 2 (L) (`WriteWithoutResponse`).
+pub const RUMBLE_JOYCON2_L: Uuid = uuid!("289326cb-a471-485d-a8f4-240c14f18241");
+
 /// Output (HD Rumble 2 + command) characteristic for Joy-Con 2 (R).
 pub const OUTPUT_JOYCON2_R: Uuid = uuid!("65a724b3-f1e7-4a61-8078-a342376b27ff");
 
@@ -76,9 +88,10 @@ pub fn kind_from_input_uuid(uuid: Uuid) -> DeviceKind {
 #[must_use]
 pub const fn output_uuid_for(kind: DeviceKind) -> Option<Uuid> {
     match kind {
+        DeviceKind::JoyCon2Left => Some(OUTPUT_JOYCON2_L),
         DeviceKind::JoyCon2Right => Some(OUTPUT_JOYCON2_R),
         DeviceKind::ProController2 => Some(OUTPUT_PROCON2),
-        DeviceKind::JoyCon2Left | DeviceKind::Unknown => None,
+        DeviceKind::Unknown => None,
     }
 }
 
@@ -94,6 +107,8 @@ pub fn infer_kind_from_characteristics(uuids: &[Uuid]) -> DeviceKind {
         DeviceKind::JoyCon2Right
     } else if uuids.contains(&INPUT_PROCON2) {
         DeviceKind::ProController2
+    } else if uuids.contains(&OUTPUT_JOYCON2_L) || uuids.contains(&RUMBLE_JOYCON2_L) {
+        DeviceKind::JoyCon2Left
     } else if uuids.contains(&OUTPUT_JOYCON2_R) {
         DeviceKind::JoyCon2Right
     } else if uuids.contains(&OUTPUT_PROCON2) {
@@ -111,6 +126,14 @@ mod tests {
     fn infer_device_kind_prioritizes_input_uuids() {
         assert_eq!(
             infer_kind_from_characteristics(&[INPUT_COMMON, INPUT_JOYCON2_L]),
+            DeviceKind::JoyCon2Left
+        );
+        assert_eq!(
+            infer_kind_from_characteristics(&[OUTPUT_JOYCON2_L, COMMAND_RESPONSE]),
+            DeviceKind::JoyCon2Left
+        );
+        assert_eq!(
+            infer_kind_from_characteristics(&[RUMBLE_JOYCON2_L]),
             DeviceKind::JoyCon2Left
         );
         assert_eq!(
@@ -134,10 +157,12 @@ mod tests {
             kind_from_input_uuid(INPUT_JOYCON2_R),
             DeviceKind::JoyCon2Right
         );
+        assert_eq!(output_uuid_for(DeviceKind::JoyCon2Left), Some(OUTPUT_JOYCON2_L));
         assert_eq!(output_uuid_for(DeviceKind::JoyCon2Right), Some(OUTPUT_JOYCON2_R));
         assert_eq!(output_uuid_for(DeviceKind::ProController2), Some(OUTPUT_PROCON2));
         assert!(is_known_input_uuid(INPUT_COMMON));
         assert!(is_known_input_uuid(INPUT_PROCON2));
         assert!(!is_known_input_uuid(COMMAND_WRITE));
+        assert!(!is_known_input_uuid(COMMAND_RESPONSE));
     }
 }

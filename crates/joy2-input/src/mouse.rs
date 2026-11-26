@@ -43,6 +43,8 @@ pub struct MouseConfig {
     /// Emit discrete/continuous [`MouseSliderEvent`] updates when sliding.
     pub enable_slider: bool,
     pub slider_step_units: f32,
+    /// Exponential moving average smoothing factor in `(0.0, 1.0]` (`1.0` disables smoothing).
+    pub smoothing_alpha: f32,
 }
 
 impl Default for MouseConfig {
@@ -59,6 +61,7 @@ impl Default for MouseConfig {
             auto_lock_threshold: 16.0,
             enable_slider: false,
             slider_step_units: 24.0,
+            smoothing_alpha: 1.0,
         }
     }
 }
@@ -115,6 +118,8 @@ pub struct MouseProcessor {
     auto_locked_axis: Option<MouseSliderAxis>,
     auto_accum_x: f32,
     auto_accum_y: f32,
+    smooth_dx: f32,
+    smooth_dy: f32,
     slider_remainder: f32,
 }
 
@@ -128,6 +133,8 @@ impl MouseProcessor {
             auto_locked_axis: None,
             auto_accum_x: 0.0,
             auto_accum_y: 0.0,
+            smooth_dx: 0.0,
+            smooth_dy: 0.0,
             slider_remainder: 0.0,
         }
     }
@@ -147,6 +154,8 @@ impl MouseProcessor {
             self.auto_locked_axis = None;
             self.auto_accum_x = 0.0;
             self.auto_accum_y = 0.0;
+            self.smooth_dx = 0.0;
+            self.smooth_dy = 0.0;
             self.slider_remainder = 0.0;
         }
 
@@ -166,6 +175,23 @@ impl MouseProcessor {
         let (mut dx, mut dy, locked_axis) = if active_motion {
             let mut sx = rx * self.config.sensitivity_x * if self.config.invert_x { -1.0 } else { 1.0 };
             let mut sy = ry * self.config.sensitivity_y * if self.config.invert_y { -1.0 } else { 1.0 };
+
+            let alpha = self.config.smoothing_alpha.clamp(0.01, 1.0);
+            if alpha < 1.0 {
+                self.smooth_dx = self.smooth_dx * (1.0 - alpha) + sx * alpha;
+                self.smooth_dy = self.smooth_dy * (1.0 - alpha) + sy * alpha;
+                if sx == 0.0 && self.smooth_dx.abs() < 0.05 {
+                    self.smooth_dx = 0.0;
+                }
+                if sy == 0.0 && self.smooth_dy.abs() < 0.05 {
+                    self.smooth_dy = 0.0;
+                }
+                sx = self.smooth_dx;
+                sy = self.smooth_dy;
+            } else {
+                self.smooth_dx = sx;
+                self.smooth_dy = sy;
+            }
 
             let locked = match self.config.axis_lock {
                 MouseAxisLock::None => None,
@@ -206,6 +232,8 @@ impl MouseProcessor {
             };
             (sx, sy, locked)
         } else {
+            self.smooth_dx = 0.0;
+            self.smooth_dy = 0.0;
             (0.0, 0.0, None)
         };
 
@@ -281,6 +309,8 @@ impl MouseProcessor {
         self.auto_locked_axis = None;
         self.auto_accum_x = 0.0;
         self.auto_accum_y = 0.0;
+        self.smooth_dx = 0.0;
+        self.smooth_dy = 0.0;
         self.slider_remainder = 0.0;
         self.state = MouseState::default();
         (self.state, prev_surface)
@@ -390,5 +420,37 @@ mod tests {
         let s4 = out4.slider.unwrap();
         assert_eq!(s4.axis, MouseSliderAxis::Vertical);
         assert_eq!(s4.steps, -1);
+    }
+
+    #[test]
+    fn ema_smoothing_dampens_spikes_and_resets_on_lift() {
+        let mut proc = MouseProcessor::new(MouseConfig {
+            smoothing_alpha: 0.5,
+            ..Default::default()
+        });
+
+        // Step 1: 0 * 0.5 + 20 * 0.5 = 10.0
+        let out1 = proc.process(1_000, sample(20, 0, 0x20));
+        assert_eq!(out1.state.dx, 10.0);
+        assert_eq!(out1.state.dy, 0.0);
+
+        // Step 2: 10 * 0.5 + 20 * 0.5 = 15.0
+        let out2 = proc.process(2_000, sample(20, 0, 0x20));
+        assert_eq!(out2.state.dx, 15.0);
+
+        // Repeated zeroes decay below 0.05 cutoff and snap to exactly 0.0.
+        let mut settled = out2;
+        for step in 0..16 {
+            settled = proc.process((step + 3) * 1_000, sample(0, 0, 0x20));
+        }
+        assert_eq!(settled.state.dx, 0.0);
+        assert!(settled.moved.is_none());
+
+        // Accumulate state, lift off surface, and confirm next touchdown starts fresh from 0 -> 10.0.
+        let out3 = proc.process(20_000, sample(20, 0, 0x20));
+        assert_eq!(out3.state.dx, 10.0);
+        let _ = proc.process(21_000, sample(0, 0, MOUSE_SURFACE_LIFTED));
+        let out4 = proc.process(22_000, sample(20, 0, 0x20));
+        assert_eq!(out4.state.dx, 10.0);
     }
 }

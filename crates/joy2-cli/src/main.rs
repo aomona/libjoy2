@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use futures::StreamExt;
 use joy2_protocol::uuid::{
-    COMMAND_WRITE, PRIMARY_SERVICE, infer_kind_from_characteristics, is_known_input_uuid,
-    output_uuid_for,
+    COMMAND_RESPONSE, COMMAND_WRITE, LARGE_COMMAND_WRITE, PRIMARY_SERVICE, RUMBLE_JOYCON2_L,
+    infer_kind_from_characteristics, is_known_input_uuid, output_uuid_for,
 };
 use joy2_protocol::{
     CaptureDirection, CaptureRecord, CommonInputReport, DeviceKind, FeatureMask,
@@ -12,8 +12,8 @@ use libjoy2::transport::btleplug::BtleplugTransport;
 use libjoy2::{
     BleConnection, BleScanner, Button, Buttons, CharProperties, ChordMode, ChordRule,
     ConnectionState, ControllerConfig, ControllerEvent, DiscoveredDevice, GattProfile,
-    GestureConfig, InputEvent, Joy2Error, Joy2Manager, MouseAxisLock, MouseConfig, Orientation,
-    ScanFilter, Transport, WriteMode,
+    GestureConfig, HapticPattern, ImuConfig, InputEvent, Joy2Error, Joy2Manager, MouseAxisLock,
+    MouseConfig, Orientation, PlayerLedMask, PlayerLedPattern, ScanFilter, Transport, WriteMode,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -124,12 +124,36 @@ enum Commands {
         /// Set 4-bit player LED mask (hex, e.g. 0x01..=0x0F) after connecting
         #[arg(long)]
         leds: Option<String>,
+        /// Blink player LEDs at 400ms (uses --leds mask or defaults to LED 1)
+        #[arg(long)]
+        blink_leds: bool,
         /// Trigger built-in HD Rumble 2 haptic preset ID (hex, e.g. 0x03) after connecting
         #[arg(long)]
         rumble_preset: Option<String>,
+        /// Trigger a double-tap HD Rumble 2 confirmation pattern after connecting
+        #[arg(long)]
+        double_tap_rumble: bool,
+        /// Enable IMU wrist-twist dial step detection (15 deg/step around roll axis)
+        #[arg(long)]
+        twist_dial: bool,
         /// Minimum interval in milliseconds between printed [IMU] attitude lines
         #[arg(long, default_value_t = 250)]
         imu_interval_ms: u64,
+        /// Read and apply factory analog stick calibration from SPI flash upon connecting
+        #[arg(long)]
+        factory_cal: bool,
+    },
+    /// Read SPI flash factory identity, hardware RGB colors, and stick calibration bounds
+    Info {
+        /// Optional device ID (or unique prefix) from `joy2-cli scan`
+        #[arg(long)]
+        id: Option<String>,
+        /// BLE scan timeout in seconds when locating the target device
+        #[arg(long, default_value_t = 5)]
+        scan_timeout: u64,
+        /// Optional output JSON file path to save a `ControllerProfile` snapshot
+        #[arg(long)]
+        save_profile: Option<PathBuf>,
     },
 }
 
@@ -168,8 +192,12 @@ struct MonitorOptions {
     mouse_slider: bool,
     feature_mask: Option<String>,
     leds: Option<String>,
+    blink_leds: bool,
     rumble_preset: Option<String>,
+    double_tap_rumble: bool,
+    twist_dial: bool,
     imu_interval_ms: u64,
+    factory_cal: bool,
 }
 
 struct MonitorDisplay {
@@ -199,7 +227,8 @@ async fn main() {
 }
 
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,btleplug=off"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -246,8 +275,12 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
             mouse_slider,
             feature_mask,
             leds,
+            blink_leds,
             rumble_preset,
+            double_tap_rumble,
+            twist_dial,
             imu_interval_ms,
+            factory_cal,
         } => {
             cmd_monitor(MonitorOptions {
                 id,
@@ -262,12 +295,107 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
                 mouse_slider,
                 feature_mask,
                 leds,
+                blink_leds,
                 rumble_preset,
+                double_tap_rumble,
+                twist_dial,
                 imu_interval_ms,
+                factory_cal,
             })
             .await
         }
+        Commands::Info {
+            id,
+            scan_timeout,
+            save_profile,
+        } => cmd_info(id, scan_timeout, save_profile).await,
     }
+}
+
+async fn cmd_info(
+    id: Option<String>,
+    scan_timeout_secs: u64,
+    save_profile: Option<PathBuf>,
+) -> Result<(), Joy2Error> {
+    let manager = Joy2Manager::new().await?;
+    let filter = ScanFilter {
+        include_all_ble: id.is_some(),
+        target_kinds: None,
+    };
+
+    println!("Scanning for Switch 2 controller ({scan_timeout_secs}s)...");
+    let devices = manager
+        .scan_with_filter(filter, Duration::from_secs(scan_timeout_secs))
+        .await?;
+
+    let Some(target) = select_target_device(&devices, id.as_deref())? else {
+        return Ok(());
+    };
+
+    println!("Connecting to {} [{}]...", target.id, target.kind);
+    let controller = manager
+        .connect(&target.id, ControllerConfig::default())
+        .await?;
+
+    let info_res = controller.read_factory_info().await;
+    let cal_res = controller.read_factory_stick_calibration().await;
+    let profile_res = if save_profile.is_some() {
+        Some(controller.export_profile(false).await)
+    } else {
+        None
+    };
+    let _ = controller.sleep_and_disconnect().await;
+
+    let info = info_res?;
+    let cals = cal_res?;
+
+    println!("\n=== Factory Device Info ({}) ===", controller.kind());
+    println!("Serial Number : {}", info.serial_number);
+    println!("VID / PID     : {:#06x} / {:#06x}", info.vendor_id, info.product_id);
+    println!("Hardware Flags: {:02x?}", info.hardware_flags);
+    let fmt_color = |c: Option<libjoy2::RgbColor>| {
+        c.map_or_else(|| "none".to_owned(), |rgb| rgb.to_string())
+    };
+    println!("Body Color    : {}", fmt_color(info.body_color));
+    println!("Button Color  : {}", fmt_color(info.button_color));
+    println!("Accent Color  : {}", fmt_color(info.accent_color));
+    println!("Secondary Col.: {}", fmt_color(info.secondary_color));
+
+    println!("\n=== Factory Stick Calibration ===");
+    if let Some(left) = cals.left {
+        println!(
+            "Left Stick    : center=({}, {}) X=[{}..={}] Y=[{}..={}]",
+            left.center_x, left.center_y, left.min_x, left.max_x, left.min_y, left.max_y
+        );
+    }
+    if let Some(right) = cals.right {
+        println!(
+            "Right Stick   : center=({}, {}) X=[{}..={}] Y=[{}..={}]",
+            right.center_x, right.center_y, right.min_x, right.max_x, right.min_y, right.max_y
+        );
+    }
+    if cals.left.is_none() && cals.right.is_none() {
+        println!("(none present / erased)");
+    }
+
+    if let Some(path) = save_profile {
+        let mut profile = profile_res.expect("requested when save_profile is Some")?;
+        profile.factory_info = Some(info);
+        profile.left_calibration = cals.left;
+        profile.right_calibration = cals.right;
+        let json = profile
+            .to_json_pretty()
+            .map_err(|e| Joy2Error::Transport(e.to_string()))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| Joy2Error::Transport(e.to_string()))?;
+        }
+        fs::write(&path, json).map_err(|e| Joy2Error::Transport(e.to_string()))?;
+        println!("\nSaved controller profile to {}", path.display());
+    }
+
+    Ok(())
 }
 
 async fn cmd_scan(timeout_secs: u64, all: bool) -> Result<(), Joy2Error> {
@@ -323,7 +451,7 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
         .transpose()
         .map_err(Joy2Error::Transport)?;
 
-    let show_imu = opts.sensors || opts.imu || opts.feature_mask.is_some();
+    let show_imu = opts.sensors || opts.imu || opts.twist_dial || opts.feature_mask.is_some();
     let show_mouse =
         opts.sensors || opts.mouse || opts.mouse_slider || opts.feature_mask.is_some();
     let active_mask = parsed_mask.or_else(|| (show_imu || show_mouse).then_some(FeatureMask::ALL));
@@ -351,6 +479,12 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
             ..GestureConfig::default()
         });
 
+    if opts.twist_dial {
+        cfg = cfg.with_imu_config(ImuConfig {
+            enable_twist_dial: true,
+            ..ImuConfig::default()
+        });
+    }
     if opts.mouse_slider {
         cfg = cfg.with_mouse_config(MouseConfig {
             axis_lock: MouseAxisLock::AutoDominant,
@@ -412,13 +546,45 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
     if let Some(mask) = active_mask {
         println!("Activated feature mask: {:#04x}", mask.bits());
     }
-    if let Some(led_mask) = parsed_leds {
+    if opts.blink_leds {
+        let mask = PlayerLedMask::from_bits_retain(
+            parsed_leds.unwrap_or(PlayerLedMask::LED_1.bits()),
+        );
+        println!("Blinking player LEDs (mask={:#04x}, 400ms)...", mask.bits());
+        controller
+            .set_player_led_pattern(PlayerLedPattern::Blink {
+                mask,
+                off_mask: PlayerLedMask::empty(),
+                interval: Duration::from_millis(400),
+            })
+            .await?;
+    } else if let Some(led_mask) = parsed_leds {
         println!("Setting player LEDs (mask={led_mask:#04x})...");
         controller.set_player_leds(led_mask).await?;
     }
-    if let Some(sample_id) = parsed_rumble {
+    if opts.double_tap_rumble {
+        println!("Playing double-tap haptic pattern...");
+        controller
+            .play_haptic_pattern(HapticPattern::double_tap())
+            .await?;
+    } else if let Some(sample_id) = parsed_rumble {
         println!("Playing haptic preset (id={sample_id:#04x})...");
         controller.play_haptic_preset(sample_id).await?;
+    }
+    if opts.factory_cal {
+        let applied = controller.apply_factory_stick_calibration().await?;
+        if let Some(left) = applied.left {
+            println!(
+                "Applied Left factory calibration: center=({}, {}) X=[{}..={}] Y=[{}..={}]",
+                left.center_x, left.center_y, left.min_x, left.max_x, left.min_y, left.max_y
+            );
+        }
+        if let Some(right) = applied.right {
+            println!(
+                "Applied Right factory calibration: center=({}, {}) X=[{}..={}] Y=[{}..={}]",
+                right.center_x, right.center_y, right.min_x, right.max_x, right.min_y, right.max_y
+            );
+        }
     }
 
     println!("Sample chords active: [1]=ZL+DpadUp [2]=ZL+DpadDown [3]=SL+L [4]=ZR+X [5]=GL+X");
@@ -462,7 +628,7 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
         }
     }
 
-    controller.disconnect().await?;
+    controller.sleep_and_disconnect().await?;
     println!("Disconnected.");
     Ok(())
 }
@@ -1041,6 +1207,12 @@ fn print_gatt_profile(profile: &GattProfile, kind: DeviceKind) {
                 " [Known Input]"
             } else if ch.uuid == COMMAND_WRITE {
                 " [Command Write]"
+            } else if ch.uuid == COMMAND_RESPONSE {
+                " [Command Response]"
+            } else if ch.uuid == LARGE_COMMAND_WRITE {
+                " [Large Command Write]"
+            } else if ch.uuid == RUMBLE_JOYCON2_L {
+                " [Rumble Output]"
             } else if expected_output == Some(ch.uuid) {
                 " [Known Output]"
             } else {

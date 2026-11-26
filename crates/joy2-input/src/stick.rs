@@ -1,7 +1,7 @@
 //! Analog stick calibration, orientation rotation, deadzones, directional hysteresis, and dial detection.
 
 use core::f32::consts::{PI, TAU};
-use joy2_protocol::{DeviceKind, Orientation, StickRaw, StickSide};
+use joy2_protocol::{DeviceKind, FactoryStickCalibration, Orientation, StickRaw, StickSide};
 
 /// Normalized analog stick coordinates in `[-1.0, 1.0]`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -119,6 +119,19 @@ impl StickCalibration {
         let x = normalize_axis(raw.x, self.center_x, self.min_x, self.max_x);
         let y = normalize_axis(raw.y, self.center_y, self.min_y, self.max_y);
         StickNormalized { x, y }
+    }
+}
+
+impl From<FactoryStickCalibration> for StickCalibration {
+    fn from(cal: FactoryStickCalibration) -> Self {
+        Self {
+            center_x: cal.center.x,
+            center_y: cal.center.y,
+            min_x: cal.min_x(),
+            max_x: cal.max_x(),
+            min_y: cal.min_y(),
+            max_y: cal.max_y(),
+        }
     }
 }
 
@@ -575,6 +588,16 @@ impl StickProcessor {
     #[must_use]
     pub const fn side(&self) -> StickSide {
         self.side
+    }
+
+    /// Replaces the stick calibration bounds at runtime (e.g., from factory SPI flash data).
+    pub fn set_calibration(&mut self, calibration: StickCalibration) {
+        self.calibration = calibration;
+    }
+
+    #[must_use]
+    pub const fn calibration(&self) -> StickCalibration {
+        self.calibration
     }
 
     #[must_use]

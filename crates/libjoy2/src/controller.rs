@@ -1,25 +1,201 @@
 //! Controller lifecycle, background actor loop, snapshot watch, and event streaming.
 
 use crate::error::Joy2Error;
-use crate::transport::{BleConnection, DeviceId, WriteMode};
+use crate::profile::ControllerProfile;
+use crate::transport::{BleConnection, CharProperties, DeviceId, WriteMode};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use joy2_input::{
-    ChordRule, DeadzoneConfig, DialConfig, DirectionConfig, GestureConfig, ImuConfig, InputEvent,
-    InputPipeline, InputPipelineConfig, InputSnapshot, MouseConfig, Orientation, StickCalibration,
+    ChordRule, DeadzoneConfig, DialConfig, DirectionConfig, FactoryDeviceInfo,
+    FactoryStickCalibration, GestureConfig, ImuConfig, InputEvent, InputPipeline,
+    InputPipelineConfig, InputSnapshot, MouseConfig, Orientation, SpiFlashResponse,
+    StickCalibration, StickSide,
 };
-use joy2_protocol::uuid::COMMAND_WRITE;
+use joy2_protocol::uuid::{COMMAND_RESPONSE, COMMAND_WRITE, output_uuid_for};
 use joy2_protocol::{
     Capabilities, DecodedInputReport, DeviceKind, FeatureMask, HapticPreset, PlayerLedMask,
-    PowerInfo, build_activate_features, build_play_haptic_preset, build_set_feature_mask,
+    PowerInfo, SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL,
+    SPI_ADDR_SECONDARY_STICK_CAL, SPI_LEN_FACTORY_DEVICE_INFO, SPI_LEN_STICK_CAL_READ,
+    build_activate_features, build_play_haptic_preset, build_set_feature_mask,
     build_set_player_leds, build_spi_flash_read, decode_input_report,
 };
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 use uuid::Uuid;
+
+/// High-level HD Rumble 2 haptic sequence built on verified `0x0A 0x91` presets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum HapticPattern {
+    /// Single haptic pulse.
+    Single(HapticPreset),
+    /// Two pulses separated by `gap`.
+    DoubleTap {
+        preset: HapticPreset,
+        gap: Duration,
+    },
+    /// Up to `count` pulses spaced by `interval`.
+    Burst {
+        preset: HapticPreset,
+        count: u8,
+        interval: Duration,
+    },
+    /// Custom sequence of `(preset, delay_after)` steps.
+    Sequence(Vec<(HapticPreset, Duration)>),
+}
+
+impl HapticPattern {
+    /// Single confirmation pulse using [`HapticPreset::Connect`].
+    #[must_use]
+    pub const fn click() -> Self {
+        Self::Single(HapticPreset::Connect)
+    }
+
+    /// Double-tap confirmation pattern (`80 ms` gap).
+    #[must_use]
+    pub const fn double_tap() -> Self {
+        Self::DoubleTap {
+            preset: HapticPreset::Connect,
+            gap: Duration::from_millis(80),
+        }
+    }
+
+    /// Triple-pulse alert burst (`120 ms` interval).
+    #[must_use]
+    pub const fn alert() -> Self {
+        Self::Burst {
+            preset: HapticPreset::Connect,
+            count: 3,
+            interval: Duration::from_millis(120),
+        }
+    }
+}
+
+/// Safety bounds enforced by the controller actor on scheduled haptic sequences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct HapticSafetyConfig {
+    pub max_pulses: u8,
+    pub min_pulse_interval: Duration,
+    pub max_sequence_duration: Duration,
+}
+
+impl Default for HapticSafetyConfig {
+    fn default() -> Self {
+        Self {
+            max_pulses: 8,
+            min_pulse_interval: Duration::from_millis(40),
+            max_sequence_duration: Duration::from_secs(3),
+        }
+    }
+}
+
+/// Player LED illumination mode controlled through `0x09 0x91`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum PlayerLedPattern {
+    Off,
+    Solid(PlayerLedMask),
+    PlayerNumber(u8),
+    Blink {
+        mask: PlayerLedMask,
+        off_mask: PlayerLedMask,
+        interval: Duration,
+    },
+}
+
+fn expand_haptic_pattern(
+    pattern: &HapticPattern,
+    safety: HapticSafetyConfig,
+) -> VecDeque<(HapticPreset, Duration)> {
+    if safety.max_pulses == 0 {
+        return VecDeque::new();
+    }
+
+    let raw: Vec<(HapticPreset, Duration)> = match pattern {
+        HapticPattern::Single(preset) => vec![(*preset, Duration::ZERO)],
+        HapticPattern::DoubleTap { preset, gap } => {
+            vec![(*preset, *gap), (*preset, Duration::ZERO)]
+        }
+        HapticPattern::Burst {
+            preset,
+            count,
+            interval,
+        } => {
+            let n = *count as usize;
+            (0..n)
+                .map(|i| {
+                    let delay = if i + 1 < n { *interval } else { Duration::ZERO };
+                    (*preset, delay)
+                })
+                .collect()
+        }
+        HapticPattern::Sequence(items) => items.clone(),
+    };
+
+    let mut out: VecDeque<(HapticPreset, Duration)> = VecDeque::new();
+    let mut prev_fire = Duration::ZERO;
+    let mut prev_delay = Duration::ZERO;
+
+    for (idx, (preset, raw_delay)) in raw.into_iter().enumerate() {
+        if out.len() >= safety.max_pulses as usize {
+            break;
+        }
+        if idx == 0 {
+            out.push_back((preset, Duration::ZERO));
+            prev_delay = raw_delay.max(safety.min_pulse_interval);
+        } else {
+            let fire_at = prev_fire.saturating_add(prev_delay);
+            if fire_at > safety.max_sequence_duration {
+                break;
+            }
+            if let Some(last) = out.back_mut() {
+                last.1 = prev_delay;
+            }
+            out.push_back((preset, Duration::ZERO));
+            prev_fire = fire_at;
+            prev_delay = raw_delay.max(safety.min_pulse_interval);
+        }
+    }
+
+    out
+}
+
+const fn led_mask_for(pattern: PlayerLedPattern, blink_on: bool) -> u8 {
+    match pattern {
+        PlayerLedPattern::Off => 0,
+        PlayerLedPattern::Solid(mask) => mask.bits(),
+        PlayerLedPattern::PlayerNumber(num) => PlayerLedMask::from_player_number(num).bits(),
+        PlayerLedPattern::Blink { mask, off_mask, .. } => {
+            if blink_on {
+                mask.bits()
+            } else {
+                off_mask.bits()
+            }
+        }
+    }
+}
+
+fn next_led_interval(
+    pattern: Option<PlayerLedPattern>,
+    keepalive: Option<Duration>,
+) -> Option<Duration> {
+    match pattern {
+        Some(PlayerLedPattern::Blink { interval, .. }) => {
+            Some(interval.max(Duration::from_millis(100)))
+        }
+        Some(PlayerLedPattern::Solid(_) | PlayerLedPattern::PlayerNumber(_)) => {
+            keepalive.map(|d| d.max(Duration::from_secs(1)))
+        }
+        Some(PlayerLedPattern::Off) | None => None,
+    }
+}
 
 /// Connection lifecycle state of a [`Controller`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -91,6 +267,10 @@ pub struct ControllerConfig {
     pub feature_mask: Option<FeatureMask>,
     /// Delay inserted between the two `0x0C 0x91` feature activation commands (default `500 ms`).
     pub feature_activation_delay: Duration,
+    /// Safety bounds enforced on scheduled [`HapticPattern`] sequences.
+    pub haptic_safety: HapticSafetyConfig,
+    /// Optional periodic refresh interval for non-blinking active player LEDs (minimum `1 s`).
+    pub keepalive_led_interval: Option<Duration>,
 }
 
 impl Default for ControllerConfig {
@@ -102,6 +282,8 @@ impl Default for ControllerConfig {
             emit_raw_reports: false,
             feature_mask: None,
             feature_activation_delay: Duration::from_millis(500),
+            haptic_safety: HapticSafetyConfig::default(),
+            keepalive_led_interval: None,
         }
     }
 }
@@ -232,6 +414,18 @@ impl ControllerConfig {
         self.emit_raw_reports = emit;
         self
     }
+
+    #[must_use]
+    pub fn with_haptic_safety(mut self, safety: HapticSafetyConfig) -> Self {
+        self.haptic_safety = safety;
+        self
+    }
+
+    #[must_use]
+    pub fn with_keepalive_led_interval(mut self, interval: Option<Duration>) -> Self {
+        self.keepalive_led_interval = interval;
+        self
+    }
 }
 
 /// Complete controller state snapshot published via [`tokio::sync::watch`].
@@ -261,6 +455,14 @@ pub enum ControllerEvent {
     },
 }
 
+/// Factory analog stick calibration bounds loaded from SPI flash (`0x000130A8` / `0x000130E8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FactoryStickCalibrations {
+    pub left: Option<StickCalibration>,
+    pub right: Option<StickCalibration>,
+}
+
 pub(crate) type ReconnectFn =
     Arc<dyn Fn() -> BoxFuture<'static, Result<Box<dyn BleConnection>, Joy2Error>> + Send + Sync>;
 
@@ -276,8 +478,30 @@ enum ActorCommand {
         delay: Duration,
         reply: oneshot::Sender<Result<(), Joy2Error>>,
     },
+    PlayHapticPattern {
+        pattern: HapticPattern,
+        reply: oneshot::Sender<Result<(), Joy2Error>>,
+    },
+    StopHaptics,
+    SetPlayerLedPattern {
+        pattern: PlayerLedPattern,
+        reply: oneshot::Sender<Result<(), Joy2Error>>,
+    },
+    ReadSpiFlash {
+        address: u32,
+        length: u8,
+        reply: oneshot::Sender<Result<SpiFlashResponse, Joy2Error>>,
+    },
+    SetStickCalibration {
+        side: StickSide,
+        calibration: StickCalibration,
+    },
     RecenterImu,
+    ExportProfile {
+        reply: oneshot::Sender<ControllerProfile>,
+    },
     Disconnect {
+        clear_outputs: bool,
         reply: oneshot::Sender<Result<(), Joy2Error>>,
     },
 }
@@ -313,10 +537,12 @@ pub struct Controller {
 }
 
 impl Controller {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         id: DeviceId,
         kind: DeviceKind,
         input_uuid: Uuid,
+        has_command_response: bool,
         conn: Box<dyn BleConnection>,
         config: ControllerConfig,
         reconnect_fn: Option<ReconnectFn>,
@@ -347,6 +573,7 @@ impl Controller {
             id,
             kind,
             input_uuid,
+            has_command_response,
             conn,
             pipeline,
             config,
@@ -432,20 +659,33 @@ impl Controller {
 
     /// Sets the 4-bit player LED mask (bits `0..=3`) using `0x09 0x91`.
     pub async fn set_player_leds(&self, led_mask: u8) -> Result<(), Joy2Error> {
-        if self.capabilities.player_led_count == 0 {
-            return Err(Joy2Error::UnsupportedCapability("player_leds"));
-        }
-        self.send_raw_command(
-            COMMAND_WRITE,
-            build_set_player_leds(led_mask).to_vec(),
-            WriteMode::WithoutResponse,
-        )
+        self.set_player_led_pattern(PlayerLedPattern::Solid(
+            PlayerLedMask::from_bits_retain(led_mask),
+        ))
         .await
     }
 
     /// Sets the 4 player LEDs using a typed [`PlayerLedMask`].
     pub async fn set_player_led_mask(&self, mask: PlayerLedMask) -> Result<(), Joy2Error> {
         self.set_player_leds(mask.bits()).await
+    }
+
+    /// Applies a player LED pattern (`Off`, `Solid`, `PlayerNumber`, or `Blink`) via `0x09 0x91`.
+    pub async fn set_player_led_pattern(&self, pattern: PlayerLedPattern) -> Result<(), Joy2Error> {
+        if self.capabilities.player_led_count == 0 {
+            return Err(Joy2Error::UnsupportedCapability("player_leds"));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::SetPlayerLedPattern {
+                pattern,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
     }
 
     /// Triggers a built-in HD Rumble 2 haptic preset (`0x0A 0x91`).
@@ -466,7 +706,40 @@ impl Controller {
         self.play_haptic_preset(preset.sample_id()).await
     }
 
-    /// Sends a SPI flash read request (`0x02 0x91`) for `length` bytes starting at `address`.
+    /// Plays an asynchronous [`HapticPattern`] bounded by [`ControllerConfig::haptic_safety`].
+    ///
+    /// Any previously queued haptic sequence is replaced, and pending pulses are automatically
+    /// cancelled on [`Controller::stop_haptics`], disconnection, or actor drop.
+    pub async fn play_haptic_pattern(&self, pattern: HapticPattern) -> Result<(), Joy2Error> {
+        if !self.capabilities.has_haptics {
+            return Err(Joy2Error::UnsupportedCapability("haptics"));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::PlayHapticPattern {
+                pattern,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
+    }
+
+    /// Cancels any pending scheduled pulses from a previous [`Controller::play_haptic_pattern`] call.
+    pub async fn stop_haptics(&self) -> Result<(), Joy2Error> {
+        if !self.capabilities.has_haptics {
+            return Err(Joy2Error::UnsupportedCapability("haptics"));
+        }
+        self.cmd_tx
+            .send(ActorCommand::StopHaptics)
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))
+    }
+
+    /// Sends a SPI flash read request (`0x02 0x91`) for `length` bytes starting at `address`
+    /// without awaiting the asynchronous notification response.
     pub async fn request_spi_flash_read(&self, address: u32, length: u8) -> Result<(), Joy2Error> {
         self.send_raw_command(
             COMMAND_WRITE,
@@ -474,6 +747,118 @@ impl Controller {
             WriteMode::WithoutResponse,
         )
         .await
+    }
+
+    /// Reads `length` bytes from controller SPI flash at `address` and awaits the matching
+    /// [`COMMAND_RESPONSE`] notification (with a 2-second timeout).
+    pub async fn read_spi_flash(
+        &self,
+        address: u32,
+        length: u8,
+    ) -> Result<SpiFlashResponse, Joy2Error> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::ReadSpiFlash {
+                address,
+                length,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        tokio::time::timeout(Duration::from_secs(2), reply_rx)
+            .await
+            .map_err(|_| {
+                Joy2Error::Timeout(format!(
+                    "SPI flash read timed out at addr={address:#010x} len={length}"
+                ))
+            })?
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
+    }
+
+    /// Reads and parses factory identity, PID/VID, and RGB colors from SPI flash `0x00013000`.
+    pub async fn read_factory_info(&self) -> Result<FactoryDeviceInfo, Joy2Error> {
+        let resp = self
+            .read_spi_flash(SPI_ADDR_FACTORY_DEVICE_INFO, SPI_LEN_FACTORY_DEVICE_INFO)
+            .await?;
+        Ok(FactoryDeviceInfo::parse(&resp.data)?)
+    }
+
+    /// Reads factory analog stick calibration bounds (`0x000130A8` / `0x000130E8`) for this controller.
+    pub async fn read_factory_stick_calibration(
+        &self,
+    ) -> Result<FactoryStickCalibrations, Joy2Error> {
+        match self.kind {
+            DeviceKind::JoyCon2Left => {
+                let primary = self
+                    .read_spi_flash(SPI_ADDR_PRIMARY_STICK_CAL, SPI_LEN_STICK_CAL_READ)
+                    .await?;
+                let left = FactoryStickCalibration::parse(&primary.data)?.map(Into::into);
+                Ok(FactoryStickCalibrations { left, right: None })
+            }
+            DeviceKind::JoyCon2Right => {
+                let primary = self
+                    .read_spi_flash(SPI_ADDR_PRIMARY_STICK_CAL, SPI_LEN_STICK_CAL_READ)
+                    .await?;
+                let mut right = FactoryStickCalibration::parse(&primary.data)?.map(Into::into);
+                if right.is_none() {
+                    let secondary = self
+                        .read_spi_flash(SPI_ADDR_SECONDARY_STICK_CAL, SPI_LEN_STICK_CAL_READ)
+                        .await?;
+                    right = FactoryStickCalibration::parse(&secondary.data)?.map(Into::into);
+                }
+                Ok(FactoryStickCalibrations { left: None, right })
+            }
+            DeviceKind::ProController2 => {
+                let primary = self
+                    .read_spi_flash(SPI_ADDR_PRIMARY_STICK_CAL, SPI_LEN_STICK_CAL_READ)
+                    .await?;
+                let secondary = self
+                    .read_spi_flash(SPI_ADDR_SECONDARY_STICK_CAL, SPI_LEN_STICK_CAL_READ)
+                    .await?;
+                let left = FactoryStickCalibration::parse(&primary.data)?.map(Into::into);
+                let right = FactoryStickCalibration::parse(&secondary.data)?.map(Into::into);
+                Ok(FactoryStickCalibrations { left, right })
+            }
+            DeviceKind::Unknown | _ => {
+                Err(Joy2Error::UnsupportedCapability("factory_stick_calibration"))
+            }
+        }
+    }
+
+    /// Updates analog stick calibration bounds on the active [`InputPipeline`].
+    pub async fn set_stick_calibration(
+        &self,
+        side: StickSide,
+        calibration: StickCalibration,
+    ) -> Result<(), Joy2Error> {
+        self.cmd_tx
+            .send(ActorCommand::SetStickCalibration { side, calibration })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))
+    }
+
+    /// Reads factory analog stick calibration from SPI flash and applies any present stick bounds
+    /// to the active [`InputPipeline`].
+    pub async fn apply_factory_stick_calibration(
+        &self,
+    ) -> Result<FactoryStickCalibrations, Joy2Error> {
+        let cals = self.read_factory_stick_calibration().await?;
+        if let Some(left) = cals.left {
+            self.set_stick_calibration(StickSide::Left, left).await?;
+        }
+        if let Some(right) = cals.right {
+            self.set_stick_calibration(StickSide::Right, right).await?;
+        }
+        Ok(cals)
+    }
+
+    /// Writes a device-specific Output report payload (`output_uuid_for(self.kind())`, `WriteWithoutResponse`).
+    pub async fn send_output_report(&self, data: Vec<u8>) -> Result<(), Joy2Error> {
+        let Some(uuid) = output_uuid_for(self.kind) else {
+            return Err(Joy2Error::UnsupportedCapability("output_report"));
+        };
+        self.send_raw_command(uuid, data, WriteMode::WithoutResponse)
+            .await
     }
 
     /// Re-zeros the IMU attitude processor around the current physical controller orientation.
@@ -487,12 +872,53 @@ impl Controller {
             .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))
     }
 
+    /// Exports the controller's active calibration and configuration profile, optionally fetching
+    /// [`FactoryDeviceInfo`] from SPI flash `0x00013000`.
+    pub async fn export_profile(
+        &self,
+        include_factory_info: bool,
+    ) -> Result<ControllerProfile, Joy2Error> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::ExportProfile { reply: reply_tx })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        let mut profile = reply_rx
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?;
+        if include_factory_info {
+            profile.factory_info = Some(self.read_factory_info().await?);
+        }
+        Ok(profile)
+    }
+
+    /// Clears active LEDs/haptics, flushes active inputs via failsafe, and closes the BLE link
+    /// cleanly so the controller enters native low-power standby.
+    pub async fn sleep_and_disconnect(&self) -> Result<(), Joy2Error> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ActorCommand::Disconnect {
+                clear_outputs: true,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        reply_rx.await.unwrap_or(Ok(()))
+    }
+
     /// Gracefully disconnects the controller and flushes all active inputs via failsafe.
     pub async fn disconnect(&self) -> Result<(), Joy2Error> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .cmd_tx
-            .send(ActorCommand::Disconnect { reply: reply_tx })
+            .send(ActorCommand::Disconnect {
+                clear_outputs: false,
+                reply: reply_tx,
+            })
             .await
             .is_err()
         {
@@ -502,11 +928,32 @@ impl Controller {
     }
 }
 
+fn build_exported_profile(
+    id: &DeviceId,
+    kind: DeviceKind,
+    pipeline: &InputPipeline,
+    config: &ControllerConfig,
+    feature_mask: Option<FeatureMask>,
+) -> ControllerProfile {
+    ControllerProfile {
+        device_id: id.clone(),
+        kind,
+        factory_info: None,
+        left_calibration: pipeline.stick_calibration(StickSide::Left),
+        right_calibration: pipeline.stick_calibration(StickSide::Right),
+        orientation: config.input.orientation,
+        mouse: config.input.mouse,
+        imu: config.input.imu,
+        feature_mask,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_controller_actor(
     id: DeviceId,
     kind: DeviceKind,
     input_uuid: Uuid,
+    has_command_response: bool,
     mut conn: Box<dyn BleConnection>,
     mut pipeline: InputPipeline,
     config: ControllerConfig,
@@ -519,6 +966,14 @@ async fn run_controller_actor(
     let mut conn_state = ConnectionState::Connected;
     let mut last_power: Option<PowerInfo> = None;
     let mut active_feature_mask = config.feature_mask;
+    let mut cmd_response_subscribed = has_command_response;
+    let mut pending_spi: VecDeque<(u32, oneshot::Sender<Result<SpiFlashResponse, Joy2Error>>)> =
+        VecDeque::new();
+    let mut haptic_queue: VecDeque<(HapticPreset, Duration)> = VecDeque::new();
+    let mut next_haptic_at: Option<Instant> = None;
+    let mut led_pattern: Option<PlayerLedPattern> = None;
+    let mut led_blink_on = true;
+    let mut next_led_at: Option<Instant> = None;
 
     let mut notif_stream = match conn.notifications().await {
         Ok(s) => s,
@@ -547,6 +1002,10 @@ async fn run_controller_actor(
                 .next_deadline_us()
                 .map(|deadline_us| tokio::time::sleep_until(start + Duration::from_micros(deadline_us)));
             tokio::pin!(next_sleep);
+            let next_haptic_sleep = next_haptic_at.map(tokio::time::sleep_until);
+            tokio::pin!(next_haptic_sleep);
+            let next_led_sleep = next_led_at.map(tokio::time::sleep_until);
+            tokio::pin!(next_led_sleep);
 
             tokio::select! {
                 maybe_pkt = notif_stream.next() => {
@@ -554,6 +1013,22 @@ async fn run_controller_actor(
                         debug!(id = %id, "notification stream ended");
                         break;
                     };
+                    if pkt.characteristic == COMMAND_RESPONSE {
+                        match SpiFlashResponse::parse(&pkt.payload) {
+                            Ok(resp) => {
+                                if let Some(pos) =
+                                    pending_spi.iter().position(|(addr, _)| *addr == resp.address)
+                                    && let Some((_, tx)) = pending_spi.remove(pos)
+                                {
+                                    let _ = tx.send(Ok(resp));
+                                }
+                            }
+                            Err(err) => {
+                                debug!(id = %id, "ignored non-SPI response on COMMAND_RESPONSE: {err}");
+                            }
+                        }
+                        continue;
+                    }
                     let now_us = start.elapsed().as_micros() as u64;
                     match decode_input_report(pkt.characteristic, kind, &pkt.payload) {
                         Ok(decoded) => {
@@ -594,6 +1069,54 @@ async fn run_controller_actor(
                         publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
                     }
                 }
+                () = async {
+                    if let Some(timer) = next_haptic_sleep.as_mut().as_pin_mut() {
+                        timer.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some((preset, delay_after)) = haptic_queue.pop_front() {
+                        let frame = build_play_haptic_preset(preset.sample_id());
+                        match conn.write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse).await {
+                            Ok(()) => {
+                                next_haptic_at = (!haptic_queue.is_empty())
+                                    .then(|| Instant::now() + delay_after);
+                            }
+                            Err(err) => {
+                                warn!(id = %id, "scheduled haptic write failed: {err}");
+                                haptic_queue.clear();
+                                next_haptic_at = None;
+                            }
+                        }
+                    } else {
+                        next_haptic_at = None;
+                    }
+                }
+                () = async {
+                    if let Some(timer) = next_led_sleep.as_mut().as_pin_mut() {
+                        timer.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(pat) = led_pattern {
+                        if matches!(pat, PlayerLedPattern::Blink { .. }) {
+                            led_blink_on = !led_blink_on;
+                        }
+                        let frame = build_set_player_leds(led_mask_for(pat, led_blink_on));
+                        if let Err(err) = conn
+                            .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
+                            .await
+                        {
+                            warn!(id = %id, "scheduled LED pattern write failed: {err}");
+                        }
+                        next_led_at = next_led_interval(led_pattern, config.keepalive_led_interval)
+                            .map(|d| Instant::now() + d);
+                    } else {
+                        next_led_at = None;
+                    }
+                }
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
                         manual_stop = true;
@@ -610,11 +1133,82 @@ async fn run_controller_actor(
                                 activate_feature_mask_on_conn(conn.as_mut(), mask, delay).await;
                             let _ = reply.send(res);
                         }
+                        ActorCommand::PlayHapticPattern { pattern, reply } => {
+                            let mut queue = expand_haptic_pattern(&pattern, config.haptic_safety);
+                            haptic_queue.clear();
+                            next_haptic_at = None;
+                            if let Some((first, delay_after)) = queue.pop_front() {
+                                let frame = build_play_haptic_preset(first.sample_id());
+                                let res = conn
+                                    .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
+                                    .await;
+                                if res.is_ok() && !queue.is_empty() {
+                                    haptic_queue = queue;
+                                    next_haptic_at = Some(Instant::now() + delay_after);
+                                }
+                                let _ = reply.send(res);
+                            } else {
+                                let _ = reply.send(Ok(()));
+                            }
+                        }
+                        ActorCommand::StopHaptics => {
+                            haptic_queue.clear();
+                            next_haptic_at = None;
+                        }
+                        ActorCommand::SetPlayerLedPattern { pattern, reply } => {
+                            let frame = build_set_player_leds(led_mask_for(pattern, true));
+                            let res = conn
+                                .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
+                                .await;
+                            if res.is_ok() {
+                                led_pattern = if matches!(pattern, PlayerLedPattern::Off) {
+                                    None
+                                } else {
+                                    Some(pattern)
+                                };
+                                led_blink_on = true;
+                                next_led_at =
+                                    next_led_interval(led_pattern, config.keepalive_led_interval)
+                                        .map(|d| Instant::now() + d);
+                            }
+                            let _ = reply.send(res);
+                        }
+                        ActorCommand::ReadSpiFlash { address, length, reply } => {
+                            if !cmd_response_subscribed {
+                                let _ = reply.send(Err(Joy2Error::UnsupportedCapability("command_response")));
+                            } else {
+                                let frame = build_spi_flash_read(address, length);
+                                match conn.write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse).await {
+                                    Ok(()) => pending_spi.push_back((address, reply)),
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err));
+                                    }
+                                }
+                            }
+                        }
+                        ActorCommand::SetStickCalibration { side, calibration } => {
+                            pipeline.set_stick_calibration(side, calibration);
+                        }
                         ActorCommand::RecenterImu => {
                             pipeline.recenter_imu();
                             publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
                         }
-                        ActorCommand::Disconnect { reply } => {
+                        ActorCommand::ExportProfile { reply } => {
+                            let _ = reply.send(build_exported_profile(
+                                &id,
+                                kind,
+                                &pipeline,
+                                &config,
+                                active_feature_mask,
+                            ));
+                        }
+                        ActorCommand::Disconnect { clear_outputs, reply } => {
+                            if clear_outputs && kind.capabilities().player_led_count > 0 {
+                                let frame = build_set_player_leds(0x00);
+                                let _ = conn
+                                    .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
+                                    .await;
+                            }
                             disconnect_reply = Some(reply);
                             manual_stop = true;
                             break;
@@ -622,6 +1216,15 @@ async fn run_controller_actor(
                     }
                 }
             }
+        }
+
+        haptic_queue.clear();
+        next_haptic_at = None;
+        next_led_at = None;
+        while let Some((_, tx)) = pending_spi.pop_front() {
+            let _ = tx.send(Err(Joy2Error::Disconnected(
+                "disconnected while awaiting SPI response".into(),
+            )));
         }
 
         let now_us = start.elapsed().as_micros() as u64;
@@ -684,7 +1287,7 @@ async fn run_controller_actor(
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
                         None | Some(ActorCommand::Disconnect { .. }) => {
-                            if let Some(ActorCommand::Disconnect { reply }) = maybe_cmd {
+                            if let Some(ActorCommand::Disconnect { reply, .. }) = maybe_cmd {
                                 let _ = reply.send(Ok(()));
                             }
                             transition_state(&mut conn_state, ConnectionState::Disconnected, &event_tx);
@@ -692,12 +1295,33 @@ async fn run_controller_actor(
                             break 'session;
                         }
                         Some(ActorCommand::Write { reply, .. })
-                        | Some(ActorCommand::SetFeatureMask { reply, .. }) => {
+                        | Some(ActorCommand::SetFeatureMask { reply, .. })
+                        | Some(ActorCommand::PlayHapticPattern { reply, .. })
+                        | Some(ActorCommand::SetPlayerLedPattern { reply, .. }) => {
                             let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
+                        }
+                        Some(ActorCommand::ReadSpiFlash { reply, .. }) => {
+                            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
+                        }
+                        Some(ActorCommand::StopHaptics) => {
+                            haptic_queue.clear();
+                            next_haptic_at = None;
+                        }
+                        Some(ActorCommand::SetStickCalibration { side, calibration }) => {
+                            pipeline.set_stick_calibration(side, calibration);
                         }
                         Some(ActorCommand::RecenterImu) => {
                             pipeline.recenter_imu();
                             publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
+                        }
+                        Some(ActorCommand::ExportProfile { reply }) => {
+                            let _ = reply.send(build_exported_profile(
+                                &id,
+                                kind,
+                                &pipeline,
+                                &config,
+                                active_feature_mask,
+                            ));
                         }
                     }
                 }
@@ -711,6 +1335,15 @@ async fn run_controller_actor(
                     let init_res = async {
                         let profile = new_conn.discover_gatt().await?;
                         new_conn.subscribe(input_uuid).await?;
+                        let has_resp = if let Some(ch) = profile.find_characteristic(COMMAND_RESPONSE)
+                            && (ch.properties.contains(CharProperties::NOTIFY)
+                                || ch.properties.contains(CharProperties::INDICATE))
+                        {
+                            new_conn.subscribe(COMMAND_RESPONSE).await?;
+                            true
+                        } else {
+                            false
+                        };
                         if let Some(mask) = active_feature_mask {
                             if profile.find_characteristic(COMMAND_WRITE).is_none() {
                                 return Err(Joy2Error::HandshakeFailed(format!(
@@ -724,14 +1357,29 @@ async fn run_controller_actor(
                             )
                             .await?;
                         }
-                        new_conn.notifications().await
+                        let stream = new_conn.notifications().await?;
+                        Ok::<_, Joy2Error>((has_resp, stream))
                     }
                     .await;
 
                     match init_res {
-                        Ok(new_stream) => {
+                        Ok((has_resp, new_stream)) => {
+                            cmd_response_subscribed = has_resp;
                             conn = new_conn;
                             notif_stream = new_stream;
+                            if let Some(pat) = led_pattern {
+                                led_blink_on = true;
+                                let frame =
+                                    build_set_player_leds(led_mask_for(pat, led_blink_on));
+                                let _ = conn
+                                    .write(COMMAND_WRITE, &frame, WriteMode::WithoutResponse)
+                                    .await;
+                                next_led_at = next_led_interval(
+                                    led_pattern,
+                                    config.keepalive_led_interval,
+                                )
+                                .map(|d| Instant::now() + d);
+                            }
                             transition_state(
                                 &mut conn_state,
                                 ConnectionState::Connected,
@@ -839,5 +1487,80 @@ mod tests {
 
         let all = ControllerConfig::default().with_all_sensors();
         assert_eq!(all.feature_mask, Some(FeatureMask::ALL));
+    }
+
+    #[test]
+    fn haptic_safety_enforces_max_pulses_interval_and_max_duration() {
+        let safety = HapticSafetyConfig {
+            max_pulses: 3,
+            min_pulse_interval: Duration::from_millis(50),
+            max_sequence_duration: Duration::from_millis(200),
+        };
+
+        // Clamps short interval up to 50ms and caps count at max_pulses=3.
+        let burst = expand_haptic_pattern(
+            &HapticPattern::Burst {
+                preset: HapticPreset::Connect,
+                count: 6,
+                interval: Duration::from_millis(10),
+            },
+            safety,
+        );
+        assert_eq!(burst.len(), 3);
+        assert_eq!(burst[0].1, Duration::from_millis(50));
+        assert_eq!(burst[1].1, Duration::from_millis(50));
+        assert_eq!(burst[2].1, Duration::ZERO);
+
+        // Drops pulses whose onset would exceed max_sequence_duration (0ms, 150ms keep; 300ms dropped).
+        let long_seq = expand_haptic_pattern(
+            &HapticPattern::Burst {
+                preset: HapticPreset::Connect,
+                count: 5,
+                interval: Duration::from_millis(150),
+            },
+            safety,
+        );
+        assert_eq!(long_seq.len(), 2);
+        assert_eq!(long_seq[0].1, Duration::from_millis(150));
+
+        // max_pulses = 0 completely inhibits haptic writes.
+        let zero = expand_haptic_pattern(
+            &HapticPattern::double_tap(),
+            HapticSafetyConfig {
+                max_pulses: 0,
+                ..safety
+            },
+        );
+        assert!(zero.is_empty());
+    }
+
+    #[test]
+    fn led_pattern_helpers_compute_masks_and_clamped_intervals() {
+        assert_eq!(led_mask_for(PlayerLedPattern::Off, true), 0x00);
+        assert_eq!(led_mask_for(PlayerLedPattern::PlayerNumber(2), true), 0x03);
+        let blink = PlayerLedPattern::Blink {
+            mask: PlayerLedMask::LED_1 | PlayerLedMask::LED_4,
+            off_mask: PlayerLedMask::LED_2,
+            interval: Duration::from_millis(20),
+        };
+        assert_eq!(led_mask_for(blink, true), 0x09);
+        assert_eq!(led_mask_for(blink, false), 0x02);
+
+        // Blink intervals clamp to >= 100ms, keepalive clamps to >= 1s, Off yields None.
+        assert_eq!(
+            next_led_interval(Some(blink), None),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            next_led_interval(
+                Some(PlayerLedPattern::Solid(PlayerLedMask::LED_1)),
+                Some(Duration::from_millis(250))
+            ),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_led_interval(Some(PlayerLedPattern::Off), Some(Duration::from_secs(5))),
+            None
+        );
     }
 }

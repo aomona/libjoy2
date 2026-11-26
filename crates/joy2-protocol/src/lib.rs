@@ -8,6 +8,7 @@ pub mod capture;
 pub mod command;
 pub mod device;
 pub mod report;
+pub mod spi;
 pub mod uuid;
 
 pub use advertising::{
@@ -26,4 +27,9 @@ pub use report::{
     ImuSampleRaw, MOTION_BLOCK_LEN, MOUSE_SURFACE_LIFTED, MotionBlockRaw, MouseRaw, PowerInfo,
     ProtocolError, SENSOR_FLAG_ACTIVE, decode_input_report, decode_joycon2_left,
     decode_joycon2_right, decode_procon2, unpack_stick_12bit,
+};
+pub use spi::{
+    FactoryDeviceInfo, FactoryStickCalibration, RgbColor, SPI_ADDR_FACTORY_DEVICE_INFO,
+    SPI_ADDR_PRIMARY_STICK_CAL, SPI_ADDR_SECONDARY_STICK_CAL, SPI_LEN_FACTORY_DEVICE_INFO,
+    SPI_LEN_STICK_CAL_READ, SPI_RESPONSE_HEADER_LEN, SpiFlashResponse,
 };
