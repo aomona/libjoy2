@@ -15,9 +15,10 @@ Nintendo Switch 2 の各種コントローラー（**Joy-Con 2 (L)** / **Joy-Con
 | **光学マウスセンサー** (`dx, dy`, 接地/宙浮き判定, 軸ロック, 1D スライダー) | 対応 | 対応 | 非搭載 | `[実機検証済み]` |
 | **6 軸 IMU**（加速度・ジャイロ物理単位、クォータニオン / オイラー角、リセンター、ひねり・シェイク検出） | 対応 | 対応 | 対応 | `[実機検証済み]` |
 | **プレイヤー LED**（点灯・点滅パターン、`0x09 0x91`） | 対応 | 対応 | 対応 | `[実機検証済み]` |
-| **HD 振動 2 プリセット** (`0x0A 0x91`・パターン再生・安全タイムアウト自動停止) | 対応 | 対応 | 対応 | `[実機検証済み]`（連続生 LRA 波形は未解析） |
+| **HD 振動 2（プリセット & 連続生 LRA 波形）** | 対応 | 対応 | 対応 | プリセット `0x0A 0x91` `[実機検証済み]` / 連続生 LRA 波形 (`42B`) `[実機音楽再生確認・詳細校正中]` |
 | **SPI Flash**（デバイス情報・本体/ボタン RGB 色・工場スティック校正読み出し `0x02 0x91`） | 対応 | 対応 | 対応 | `[実機検証済み]` |
 | **複数台同時接続 & L+R 仮想ペア統合** (`ControllerHub`, `PairedJoyCon2`, クロスハンドコード, 片側切断フェイルセーフ) | 対応 | 対応 | 対応 | `[実機検証済み / モック結合テスト済み]` |
+| **即時 BLE 検知接続 & ホストボンディング / ボタン起動再接続 (`0x15`)** | 対応 | 対応 | 対応 | `[実機検証済み]` |
 | **NFC / amiibo (`nfc` feature)** | 非搭載 | 状態監視・汎用フレーム | 状態監視・汎用フレーム | `[プロトコル基盤実装済み / 実機 NFC 読み書きコマンド未確定]` |
 | **3.5mm ヘッドセット音声 (`experimental-audio` feature)** | 非搭載 | 非搭載 | FW 2.0.0+ 入力対応 | **入力 (ジャック判定・48kHz Mono 20ms CBR Opus 録音) `[実機検証済み]`** / **出力側・TRRS 肉声 `[未検証]`** |
 
@@ -61,15 +62,13 @@ tokio = { version = "1", features = ["full"] }
 ```rust
 use libjoy2::{
     Button, Buttons, ChordMode, ChordRule, ControllerConfig, ControllerEvent, InputEvent,
-    Joy2Manager, Orientation, PlayerLedMask,
+    Joy2Manager, Orientation, PlayerLedMask, ScanFilter,
 };
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manager = Joy2Manager::new().await?;
-    let devices = manager.scan(Duration::from_secs(5)).await?;
-    let target = devices.into_iter().next().expect("Joy-Con 2 / ProCon 2 not found");
 
     let config = ControllerConfig::default()
         .with_orientation(Orientation::Vertical)
@@ -81,7 +80,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mode: ChordMode::DelayedOnRelease,
         });
 
-    let (controller, mut events) = manager.connect_with_events(&target.id, config).await?;
+    let (target, controller, mut events) = manager
+        .connect_first(ScanFilter::default(), Duration::from_secs(10), config)
+        .await?;
+    println!("Connected immediately to {} [{}]", target.id, controller.kind());
     let _ = controller.apply_factory_stick_calibration().await;
     controller.set_player_led_mask(PlayerLedMask::LED_1).await?;
 
@@ -120,7 +122,11 @@ cargo run -p joy2-cli -- info
 # ライブモニター（IMU・光学マウス 1D スライダー・工場校正・LED・振動確認）
 cargo run -p joy2-cli -- monitor --factory-cal --sensors --mouse-slider --leds 0x01 --rumble-preset 0x03
 
-# Joy-Con 2 (L)+(R) ペアモニター
+# 一度だけホスト登録（次回から SYNC 不要・任意のボタン押下で再接続可能）
+cargo run -p joy2-cli -- bond
+cargo run -p joy2-cli -- bond --pair
+
+# Joy-Con 2 (L)+(R) ペアモニター（--bond で接続時に自動登録も可能）
 cargo run -p joy2-cli -- pair --sensors --factory-cal --leds 0x01 --double-tap-rumble
 
 # Pro Controller 2 ヘッドセット音声 (.opus 録音) / NTAG215 ダンプ解析
@@ -133,7 +139,10 @@ cargo run -p joy2-cli -- nfc --parse-dump path/to/tag.bin
 ## OS 別 Bluetooth セットアップ & 注意点
 
 > **重要（全 OS 共通）: OS の Bluetooth 設定画面で事前にペアリングしないでください。**
-> macOS / Windows のシステム設定から先にペアリングすると、Switch 2 コントローラーの独自 GATT サービス通信が不安定または接続不可になります。**コントローラーのシンクロボタンを長押しして LED が点滅している状態** で、`libjoy2` / `joy2-cli` から直接スキャン・接続してください。
+> macOS / Windows のシステム設定から先にペアリングすると、Switch 2 コントローラーの独自 GATT サービス通信が不安定または接続不可になります。初回は **コントローラーのシンクロボタンを長押しして LED が点滅している状態** で `joy2-cli` / `libjoy2` から直接スキャン・接続してください。
+>
+> **次回から SYNC 長押し不要にするには（ホストボンディング / ボタン押下再接続）:**
+> `cargo run -p joy2-cli -- bond`（ペア L+R は `--pair`）を初回だけ実行すると、コントローラーにこの PC の Bluetooth アドレスが登録され、以降は **A ボタンなど任意のボタンを押すだけ** で再接続待機に入りそのまま繋がります（Switch 2 本体に繋ぎ直した場合は上書きされるため、戻す際に再度 `bond` が必要です）。
 
 - **macOS**:
   - 初回実行時に「システム設定 ＞ プライバシーとセキュリティ ＞ Bluetooth」で使用中のターミナルまたは IDE を許可する必要があります。

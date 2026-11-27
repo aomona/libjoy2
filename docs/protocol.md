@@ -27,6 +27,15 @@ Switch 2 コントローラーの BLE プロトコルは公式公開されてお
 
 > **実機確認済み（`0x0553` Manufacturer Data 構造）**: Switch 2 では初代 Switch と異なり **L/R の PID が逆順（`0x2066`=R, `0x2067`=L）** となっている。24 バイトの `0x0553` ペイロードではオフセット `0x03..=0x04` に Vendor ID（`7e 05` = `0x057E` LE）、`0x05..=0x06` に Product ID（`66 20` / `67 20` LE）が格納される。
 
+### 2.1 アドバタイズ種別とターゲットホスト MAC `[実機検証済み]`
+
+`0x0553` Manufacturer Data ペイロード（`btleplug` 取得時は先頭 Company ID `53 05` 除く 24 バイト）の後半には、コントローラーが **SYNC ペアリング待機中か、ホスト登録済みの通常ボタン押下再接続／Home ウェイク中か** を識別する領域が含まれる：
+
+| ペイロード Offset | Size | フィールド | 内容 |
+|---|---|---|---|
+| `0x09` | 1 | **Wake Flag** | `0x00`=SYNC ペアリング / 通常ボタン再接続、`0x81`=Home ボタンによるウェイク |
+| `0x0A..=0x0F` | 6 | **Target Host BT MAC** | **リトルエンディアン（逆バイト順）** の対象ホスト Bluetooth MAC。SYNC 長押し時は `00 00 00 00 00 00`、ボタン押下による再接続待機時はボンディング済みホスト MAC が格納される |
+
 ---
 
 ## 3. GATT サービス & キャラクタリスティック UUID リファレンス `[コミュニティ知見・要実機検証]`
@@ -309,6 +318,19 @@ FW 2.0.0+ の Pro Controller 2 実機採取 (`491` パケット: マイク無し
 - **0x91 ベンダーコマンド汎用フレーム**: `[cmd, 0x91, 0x01, subcmd, 0x00, len_u16_le, 0x00, payload...]` で `649d4ac9-...` へ送信し、`c765a961-...` で応答を受信する（実機 NFC コマンド ID / subcmd 体系は `joy2-cli nfc` / `probe --raw-cmd` にて検証予定）。
 - **NTAG215 / NDEF / amiibo データ形式（標準仕様準拠）**:
   - NTAG215 全 135 ページ × 4B = 540B（ユーザー領域ページ `4..=129` = 504B、UID 7B + BCC0/BCC1、AMIIDO モデル ID `0x54..=0x5B`、7B UID からの write password 算出、`Type 2 TLV 0x03/0xFE` および標準 `NDEF` テキスト・URI レコード）をサポート。
+
+### 5.7 ホストボンディング / 擬似 OOB ペアリング (`0x15` コマンド) `[実機検証済み]`
+
+Switch 2 コントローラーは標準 BLE SMP ペアリングをサポートせず、OS 設定画面からペアリングを試みると切断する。代わりに `COMMAND_WRITE` (`649d4ac9-...`) 経由で 4 段階の `0x15 0x91` 擬似 Out-of-Band (OOB) ボンディング手順を実行することで、ホスト Bluetooth MAC アドレスと LTK がコントローラー内部フラッシュへ永続保存される（完了後、次回からは SYNC ボタン長押しなしで任意のボタン押下により `0x0553` Reconnection アドバタイズを発信して自動再接続可能になる）。
+
+| 順 | `cmd / subcmd` | 長さ | ペイロード構造（ヘッダ `15 91 01 <subcmd> 00 <len> 00 00` 後続） | 応答 (`COMMAND_RESPONSE` `c765a961-...`) |
+|---|---|---|---|---|
+| 1 | `0x15 / 0x01` (Exchange Addresses) | 22B | `00 02 <host_mac_le: 6B> <host_mac_le: 6B>` | `15 <dir> 01 01 <status: 4B> 01 .. 01 <ctrl_mac_le: 6B>` |
+| 2 | `0x15 / 0x04` (Exchange Keys) | 25B | `00 <host_key1: 16B>` | `15 <dir> 01 04 <status: 4B> 01 <ctrl_key1: 16B>` |
+| 3 | `0x15 / 0x02` (Confirm LTK) | 25B | `00 <host_key2: 16B>` | `15 <dir> 01 02 <status: 4B> 01 <aes_resp: 16B>` |
+| 4 | `0x15 / 0x03` (Finalise Pairing) | 9B | `00` | `15 <dir> 01 03 <status: 4B> 01` |
+
+> **制約（重要）**: コントローラーが記憶するアクティブなホスト先は原則 1 台のみ。実機の Nintendo Switch 2 本体に再接続すると本体側のホストアドレスで上書きされるため、再び PC / Mac でボタン押下再接続を使いたい場合は SYNC 長押しで再度 `0x15` ボンディングを実行する必要がある。
 
 ---
 

@@ -5,8 +5,10 @@ use crate::error::Joy2Error;
 #[cfg(feature = "ble-btleplug")]
 use crate::transport::btleplug::BtleplugTransport;
 use crate::transport::{
-    BleScanner, CharProperties, DeviceId, DiscoveredDevice, GattProfile, ScanFilter, Transport,
+    BleScanner, CharProperties, DeviceId, DiscoveredDevice, DiscoveryStream, GattProfile,
+    ScanFilter, Transport,
 };
+use futures::StreamExt;
 use joy2_protocol::DeviceKind;
 use joy2_protocol::uuid::{
     COMMAND_RESPONSE, COMMAND_WRITE, INPUT_PROCON2_HEADSET, PRIMARY_SERVICE,
@@ -96,6 +98,122 @@ impl<T: Transport> Joy2Manager<T> {
         }
 
         Ok(devices)
+    }
+
+    /// Streams discovered Switch 2 controller candidates in real time until `timeout` elapses.
+    ///
+    /// Unlike [`Joy2Manager::scan_with_filter`], peripherals are yielded immediately as their BLE
+    /// advertisements arrive so callers can connect without waiting for the entire timeout.
+    pub async fn scan_stream(
+        &self,
+        filter: ScanFilter,
+        timeout: Duration,
+    ) -> Result<DiscoveryStream, Joy2Error> {
+        let raw_stream = {
+            let mut scanner_guard = self.scanner.lock().await;
+            if scanner_guard.is_none() {
+                *scanner_guard = Some(self.transport.scanner().await?);
+            }
+            let scanner = scanner_guard
+                .as_mut()
+                .expect("scanner initialized immediately above");
+            scanner.discover_stream(filter, timeout).await?
+        };
+        let cache = Arc::clone(&self.discovered_kinds);
+        let mapped = raw_stream.map(move |dev| {
+            cache
+                .lock()
+                .expect("discovered_kinds mutex poisoned")
+                .insert(dev.id.clone(), dev.kind);
+            dev
+        });
+        Ok(Box::pin(mapped))
+    }
+
+    /// Stops any active BLE scan started by this manager.
+    pub async fn stop_scan(&self) -> Result<(), Joy2Error> {
+        let mut scanner_guard = self.scanner.lock().await;
+        if let Some(scanner) = scanner_guard.as_mut() {
+            scanner.stop_scan().await?;
+        }
+        Ok(())
+    }
+
+    /// Scans up to `timeout` and returns immediately on the first device satisfying `predicate`.
+    pub async fn scan_first_matching<F>(
+        &self,
+        filter: ScanFilter,
+        timeout: Duration,
+        mut predicate: F,
+    ) -> Result<DiscoveredDevice, Joy2Error>
+    where
+        F: FnMut(&DiscoveredDevice) -> bool,
+    {
+        let mut stream = self.scan_stream(filter, timeout).await?;
+        let mut found = None;
+        while let Some(dev) = stream.next().await {
+            if predicate(&dev) {
+                found = Some(dev);
+                break;
+            }
+        }
+        drop(stream);
+        let _ = self.stop_scan().await;
+        found.ok_or_else(|| {
+            Joy2Error::DeviceNotFound(
+                "no matching Switch 2 controller discovered before scan timeout".into(),
+            )
+        })
+    }
+
+    /// Scans up to `timeout` and returns immediately on the first matching device.
+    pub async fn scan_first(
+        &self,
+        filter: ScanFilter,
+        timeout: Duration,
+    ) -> Result<DiscoveredDevice, Joy2Error> {
+        self.scan_first_matching(filter, timeout, |_| true).await
+    }
+
+    /// Scans up to `timeout`, connecting immediately to the first device satisfying `predicate`.
+    pub async fn connect_first_matching<F>(
+        &self,
+        filter: ScanFilter,
+        timeout: Duration,
+        predicate: F,
+        config: ControllerConfig,
+    ) -> Result<
+        (
+            DiscoveredDevice,
+            Controller,
+            broadcast::Receiver<ControllerEvent>,
+        ),
+        Joy2Error,
+    >
+    where
+        F: FnMut(&DiscoveredDevice) -> bool,
+    {
+        let dev = self.scan_first_matching(filter, timeout, predicate).await?;
+        let (controller, events) = self.connect_with_events(&dev.id, config).await?;
+        Ok((dev, controller, events))
+    }
+
+    /// Scans up to `timeout`, connecting immediately as soon as any matching controller is seen.
+    pub async fn connect_first(
+        &self,
+        filter: ScanFilter,
+        timeout: Duration,
+        config: ControllerConfig,
+    ) -> Result<
+        (
+            DiscoveredDevice,
+            Controller,
+            broadcast::Receiver<ControllerEvent>,
+        ),
+        Joy2Error,
+    > {
+        self.connect_first_matching(filter, timeout, |_| true, config)
+            .await
     }
 
     /// Connects to `id` and starts the controller input pipeline.
@@ -344,6 +462,33 @@ mod tests {
         assert_eq!(
             controller.snapshot().connection_state,
             ConnectionState::Disconnected
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_first_returns_immediately_without_waiting_for_timeout() {
+        let jsonl = include_str!("../../../fixtures/jc2l_sample.jsonl");
+        let transport = ReplayTransport::from_jsonl("jc2l-fast", jsonl)
+            .unwrap()
+            .with_discover_delay(Duration::from_millis(20));
+        let manager = Joy2Manager::with_transport(transport);
+
+        let started = Instant::now();
+        let (dev, controller, _events) = manager
+            .connect_first(
+                ScanFilter::default(),
+                Duration::from_secs(5),
+                ControllerConfig::default(),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(dev.kind, DeviceKind::JoyCon2Left);
+        assert_eq!(controller.kind(), DeviceKind::JoyCon2Left);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected immediate connect well before 5s timeout, took {elapsed:?}"
         );
     }
 }

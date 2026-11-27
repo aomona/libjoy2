@@ -17,8 +17,9 @@ pub mod spi;
 pub mod uuid;
 
 pub use advertising::{
-    AdvertisementInfo, NINTENDO_BLE_COMPANY_ID, NINTENDO_VENDOR_ID, PID_JOYCON2_LEFT,
-    PID_JOYCON2_RIGHT, PID_PROCON2, classify_advertisement,
+    AdvertisementInfo, AdvertisementMode, BtAddress, BtAddressParseError, NINTENDO_BLE_COMPANY_ID,
+    NINTENDO_VENDOR_ID, PID_JOYCON2_LEFT, PID_JOYCON2_RIGHT, PID_PROCON2, classify_advertisement,
+    parse_advertisement_mode,
 };
 #[cfg(feature = "experimental-audio")]
 pub use audio::{
@@ -31,9 +32,15 @@ pub use audio::{
 #[cfg(feature = "serde")]
 pub use capture::{CaptureDirection, CaptureRecord};
 pub use command::{
-    FeatureMask, HapticPreset, PlayerLedMask, VendorResponseFrame, build_activate_features,
+    CMD_BLUETOOTH_PAIRING, FeatureMask, HapticPreset, PlayerLedMask, SUBCMD_BOND_CONFIRM_LTK,
+    SUBCMD_BOND_EXCHANGE_ADDRESSES, SUBCMD_BOND_EXCHANGE_KEYS, SUBCMD_BOND_FINALISE,
+    VendorResponseFrame, build_activate_features, build_bond_confirm_ltk,
+    build_bond_confirm_ltk_payload, build_bond_exchange_addresses,
+    build_bond_exchange_addresses_payload, build_bond_exchange_keys,
+    build_bond_exchange_keys_payload, build_bond_finalise, build_bond_finalise_payload,
     build_enable_hd_rumble, build_play_haptic_preset, build_set_feature_mask,
     build_set_player_leds, build_spi_flash_read, build_vendor_91_command,
+    parse_bond_exchange_addresses_response,
 };
 pub use device::{Button, Buttons, Capabilities, DeviceKind, Orientation, StickRaw, StickSide};
 #[cfg(feature = "nfc")]

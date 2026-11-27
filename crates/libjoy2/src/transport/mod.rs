@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use bitflags::bitflags;
 use core::fmt;
 use futures::Stream;
-use joy2_protocol::{AdvertisementInfo, DeviceKind};
+use joy2_protocol::{AdvertisementInfo, AdvertisementMode, DeviceKind, parse_advertisement_mode};
 use std::pin::Pin;
 use std::time::Duration;
 use uuid::Uuid;
@@ -47,6 +47,15 @@ pub struct DiscoveredDevice {
     pub id: DeviceId,
     pub kind: DeviceKind,
     pub advertisement: AdvertisementInfo,
+}
+
+impl DiscoveredDevice {
+    /// Parses whether this advertisement is a SYNC pairing broadcast or a button-wake reconnect
+    /// targeting a specific bonded host (`` `[実機検証済み]` ``).
+    #[must_use]
+    pub fn advertisement_mode(&self) -> AdvertisementMode {
+        parse_advertisement_mode(&self.advertisement)
+    }
 }
 
 /// Filter applied while scanning for BLE devices.
@@ -191,6 +200,9 @@ pub struct NotificationPacket {
 /// Asynchronous stream of BLE characteristic notifications.
 pub type NotificationStream = Pin<Box<dyn Stream<Item = NotificationPacket> + Send>>;
 
+/// Asynchronous stream of newly discovered BLE controller candidates.
+pub type DiscoveryStream = Pin<Box<dyn Stream<Item = DiscoveredDevice> + Send>>;
+
 /// Top-level factory creating BLE scanners for a transport implementation.
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
@@ -207,6 +219,24 @@ pub trait BleScanner: Send + Sync + 'static {
         filter: ScanFilter,
         timeout: Duration,
     ) -> Result<Vec<DiscoveredDevice>, Joy2Error>;
+
+    /// Streams matching BLE peripherals immediately as advertisements arrive until `timeout` elapses.
+    ///
+    /// Transports that do not support live streaming fall back to emitting the batch result of
+    /// [`BleScanner::discover`].
+    async fn discover_stream(
+        &mut self,
+        filter: ScanFilter,
+        timeout: Duration,
+    ) -> Result<DiscoveryStream, Joy2Error> {
+        let devices = self.discover(filter, timeout).await?;
+        Ok(Box::pin(futures::stream::iter(devices)))
+    }
+
+    /// Stops any active BLE scan started by this scanner, if supported by the transport.
+    async fn stop_scan(&mut self) -> Result<(), Joy2Error> {
+        Ok(())
+    }
 
     async fn connect(&self, id: &DeviceId) -> Result<Box<dyn BleConnection>, Joy2Error>;
 }

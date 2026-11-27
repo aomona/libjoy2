@@ -2,6 +2,7 @@
 
 #[cfg(feature = "experimental-audio")]
 pub mod audio;
+pub mod bond;
 pub mod controller;
 pub mod error;
 pub mod hub;
@@ -14,6 +15,7 @@ pub mod transport;
 
 #[cfg(feature = "experimental-audio")]
 pub use audio::{AudioEvent, AudioSession};
+pub use bond::{BondResult, detect_local_bluetooth_address};
 pub use controller::{
     ConnectionState, Controller, ControllerConfig, ControllerEvent, ControllerSnapshot,
     FactoryStickCalibrations, HapticPattern, HapticSafetyConfig, PlayerLedPattern, ReconnectPolicy,
@@ -47,8 +49,14 @@ pub use joy2_protocol::nfc::{
 };
 pub use joy2_protocol::rumble::*;
 pub use joy2_protocol::{
-    self, FeatureMask, HapticPreset, PlayerLedMask, VendorResponseFrame, build_enable_hd_rumble,
-    build_vendor_91_command,
+    self, AdvertisementInfo, AdvertisementMode, BtAddress, BtAddressParseError,
+    CMD_BLUETOOTH_PAIRING, FeatureMask, HapticPreset, PlayerLedMask, SUBCMD_BOND_CONFIRM_LTK,
+    SUBCMD_BOND_EXCHANGE_ADDRESSES, SUBCMD_BOND_EXCHANGE_KEYS, SUBCMD_BOND_FINALISE,
+    VendorResponseFrame, build_bond_confirm_ltk, build_bond_confirm_ltk_payload,
+    build_bond_exchange_addresses, build_bond_exchange_addresses_payload, build_bond_exchange_keys,
+    build_bond_exchange_keys_payload, build_bond_finalise, build_bond_finalise_payload,
+    build_enable_hd_rumble, build_vendor_91_command, parse_advertisement_mode,
+    parse_bond_exchange_addresses_response,
 };
 pub use manager::Joy2Manager;
 #[cfg(feature = "nfc")]
@@ -59,6 +67,6 @@ pub use pair::{
 pub use profile::ControllerProfile;
 pub use transport::{
     BleConnection, BleScanner, CharProperties, CharacteristicInfo, DeviceId, DiscoveredDevice,
-    GattProfile, NotificationPacket, NotificationStream, ScanFilter, ServiceInfo, Transport,
-    WriteMode,
+    DiscoveryStream, GattProfile, NotificationPacket, NotificationStream, ScanFilter, ServiceInfo,
+    Transport, WriteMode,
 };

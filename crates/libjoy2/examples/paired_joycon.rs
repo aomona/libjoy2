@@ -7,25 +7,17 @@
 //! Run with: `cargo run -p libjoy2 --example paired_joycon`
 
 use libjoy2::{
-    Button, Buttons, ChordMode, ChordRule, ControllerConfig, DeviceKind, InputEvent, Joy2Error,
-    Joy2Manager, PairConnectionState, PairedConfig, PairedEvent, PairedJoyCon2, PlayerLedMask,
+    Button, Buttons, ChordMode, ChordRule, ControllerConfig, InputEvent, Joy2Error, Joy2Manager,
+    PairConnectionState, PairedConfig, PairedEvent, PairedJoyCon2, PlayerLedMask,
 };
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Joy2Error> {
     let manager = Joy2Manager::new().await?;
-    println!("Put both Joy-Con 2 (L) and (R) into SYNC mode...");
-    let devices = manager.scan(Duration::from_secs(6)).await?;
-
-    let Some(left_dev) = devices.iter().find(|d| d.kind == DeviceKind::JoyCon2Left) else {
-        println!("Joy-Con 2 (L) not found.");
-        return Ok(());
-    };
-    let Some(right_dev) = devices.iter().find(|d| d.kind == DeviceKind::JoyCon2Right) else {
-        println!("Joy-Con 2 (R) not found.");
-        return Ok(());
-    };
+    println!(
+        "Put both Joy-Con 2 (L) and (R) into SYNC mode (connecting immediately on detection, up to 15s)..."
+    );
 
     let pair_cfg = PairedConfig::default().with_chord_rule(ChordRule {
         id: 1,
@@ -34,10 +26,9 @@ async fn main() -> Result<(), Joy2Error> {
         mode: ChordMode::DelayedOnRelease,
     });
 
-    let (pair, mut events) = PairedJoyCon2::connect(
+    let (pair, mut events) = PairedJoyCon2::scan_and_connect(
         &manager,
-        &left_dev.id,
-        &right_dev.id,
+        Duration::from_secs(15),
         ControllerConfig::default(),
         pair_cfg,
     )

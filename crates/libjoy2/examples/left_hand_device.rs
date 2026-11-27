@@ -16,13 +16,7 @@ use std::time::Duration;
 async fn main() -> Result<(), Joy2Error> {
     let manager = Joy2Manager::new().await?;
     println!("Hold the SYNC button on a Switch 2 controller (do NOT pre-pair in OS settings)...");
-    let devices = manager.scan(Duration::from_secs(5)).await?;
-
-    let Some(target) = devices.into_iter().next() else {
-        println!("No Switch 2 controllers found during 5s scan.");
-        return Ok(());
-    };
-    println!("Connecting to {} [{}]...", target.id, target.kind);
+    println!("Connecting immediately upon detection (up to 10s)...");
 
     let config = ControllerConfig::default()
         .with_orientation(Orientation::Vertical)
@@ -46,9 +40,16 @@ async fn main() -> Result<(), Joy2Error> {
             mode: ChordMode::DelayedOnRelease,
         });
 
-    let (controller, mut events) = manager.connect_with_events(&target.id, config).await?;
+    let (target, controller, mut events) = manager
+        .connect_first(
+            libjoy2::ScanFilter::default(),
+            Duration::from_secs(10),
+            config,
+        )
+        .await?;
     println!(
-        "Connected: {} (mouse={}, imu={})",
+        "Connected immediately to {} ({}, mouse={}, imu={})",
+        target.id,
         controller.kind(),
         controller.capabilities().has_mouse_sensor,
         controller.capabilities().has_imu,

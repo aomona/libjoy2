@@ -2,6 +2,7 @@
 
 #[cfg(feature = "experimental-audio")]
 use crate::audio::{AudioEvent, AudioSession};
+use crate::bond::{BondResult, detect_local_bluetooth_address, generate_bond_keys};
 use crate::error::Joy2Error;
 #[cfg(feature = "nfc")]
 use crate::nfc::{NfcEvent, NfcSession};
@@ -25,12 +26,16 @@ use joy2_protocol::{
     AudioConfig, HeadsetJackState, HeadsetOpusAssembler, decode_procon2_headset_report,
 };
 use joy2_protocol::{
-    Capabilities, DecodedInputReport, DeviceKind, FeatureMask, HD_RUMBLE2_BLE_PACKET_LEN,
-    HapticPreset, PlayerLedMask, PowerInfo, SPI_ADDR_FACTORY_DEVICE_INFO,
-    SPI_ADDR_PRIMARY_STICK_CAL, SPI_ADDR_SECONDARY_STICK_CAL, SPI_LEN_FACTORY_DEVICE_INFO,
-    SPI_LEN_STICK_CAL_READ, VendorResponseFrame, build_activate_features, build_enable_hd_rumble,
-    build_play_haptic_preset, build_set_feature_mask, build_set_player_leds, build_spi_flash_read,
-    build_vendor_91_command, decode_input_report,
+    BtAddress, CMD_BLUETOOTH_PAIRING, Capabilities, DecodedInputReport, DeviceKind, FeatureMask,
+    HD_RUMBLE2_BLE_PACKET_LEN, HapticPreset, PlayerLedMask, PowerInfo,
+    SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL, SPI_ADDR_SECONDARY_STICK_CAL,
+    SPI_LEN_FACTORY_DEVICE_INFO, SPI_LEN_STICK_CAL_READ, SUBCMD_BOND_CONFIRM_LTK,
+    SUBCMD_BOND_EXCHANGE_ADDRESSES, SUBCMD_BOND_EXCHANGE_KEYS, SUBCMD_BOND_FINALISE,
+    VendorResponseFrame, build_activate_features, build_bond_confirm_ltk_payload,
+    build_bond_exchange_addresses_payload, build_bond_exchange_keys_payload,
+    build_bond_finalise_payload, build_enable_hd_rumble, build_play_haptic_preset,
+    build_set_feature_mask, build_set_player_leds, build_spi_flash_read, build_vendor_91_command,
+    decode_input_report, parse_bond_exchange_addresses_response,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -1004,6 +1009,76 @@ impl Controller {
             .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
     }
 
+    /// Runs the 4-step `0x15` pseudo-OOB bonding sequence (`0x01 -> 0x04 -> 0x02 -> 0x03`) with
+    /// caller-supplied 16-byte keys so pressing any button wakes and reconnects to `host`
+    /// without holding SYNC (`` `[実機検証済み]` ``).
+    ///
+    /// Note: Switch 2 controllers retain only one active host bond; bonding replaces the
+    /// previous console/PC host until the controller is re-synced to another host.
+    pub async fn bond_to_host_with_keys(
+        &self,
+        host: BtAddress,
+        key1: [u8; 16],
+        key2: [u8; 16],
+    ) -> Result<BondResult, Joy2Error> {
+        if host.is_zero() {
+            return Err(Joy2Error::HandshakeFailed(
+                "cannot bond controller to all-zero Bluetooth address".into(),
+            ));
+        }
+        let step1_resp = self
+            .send_vendor_91_command(
+                CMD_BLUETOOTH_PAIRING,
+                SUBCMD_BOND_EXCHANGE_ADDRESSES,
+                &build_bond_exchange_addresses_payload(host),
+            )
+            .await?;
+        let controller_address = parse_bond_exchange_addresses_response(&step1_resp);
+
+        self.send_vendor_91_command(
+            CMD_BLUETOOTH_PAIRING,
+            SUBCMD_BOND_EXCHANGE_KEYS,
+            &build_bond_exchange_keys_payload(key1),
+        )
+        .await?;
+
+        self.send_vendor_91_command(
+            CMD_BLUETOOTH_PAIRING,
+            SUBCMD_BOND_CONFIRM_LTK,
+            &build_bond_confirm_ltk_payload(key2),
+        )
+        .await?;
+
+        self.send_vendor_91_command(
+            CMD_BLUETOOTH_PAIRING,
+            SUBCMD_BOND_FINALISE,
+            &build_bond_finalise_payload(),
+        )
+        .await?;
+
+        Ok(BondResult {
+            host_address: host,
+            controller_address,
+        })
+    }
+
+    /// Bonds this controller to `host` using freshly generated random keys so subsequent button
+    /// presses wake and advertise for `host` without holding SYNC
+    /// (`` `[実機検証済み]` ``).
+    pub async fn bond_to_host(&self, host: BtAddress) -> Result<BondResult, Joy2Error> {
+        let (key1, key2) = generate_bond_keys();
+        self.bond_to_host_with_keys(host, key1, key2).await
+    }
+
+    /// Detects the local host Bluetooth adapter address and bonds this controller to it
+    /// (`` `[実機検証済み]` ``).
+    pub async fn bond_to_this_host(&self) -> Result<BondResult, Joy2Error> {
+        let host = tokio::task::spawn_blocking(detect_local_bluetooth_address)
+            .await
+            .map_err(|e| Joy2Error::Transport(format!("host BT detection task failed: {e}")))??;
+        self.bond_to_host(host).await
+    }
+
     /// Opens an [`NfcSession`] handle to monitor NFC processor states and send raw `0x91` tag
     /// commands (`Joy-Con 2 (R)` and `Pro Controller 2` only).
     #[cfg(feature = "nfc")]
@@ -1229,6 +1304,16 @@ async fn run_controller_actor(
                                 }) && let Some(PendingCommandReply::Vendor { reply, .. }) = pending_cmds.remove(pos)
                                 {
                                     let _ = reply.send(Ok(vendor_resp));
+                                } else {
+                                    debug!(
+                                        id = %id,
+                                        cmd = vendor_resp.cmd,
+                                        direction = vendor_resp.direction,
+                                        subcmd = vendor_resp.subcmd,
+                                        status = ?vendor_resp.status,
+                                        len = vendor_resp.payload.len(),
+                                        "unmatched COMMAND_RESPONSE vendor frame"
+                                    );
                                 }
                             }
                             Err(err) => {

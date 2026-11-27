@@ -14,11 +14,13 @@ use joy2_protocol::{
 };
 use libjoy2::transport::btleplug::BtleplugTransport;
 use libjoy2::{
-    AudioEvent, BleConnection, BleScanner, Button, Buttons, CharProperties, ChordMode, ChordRule,
-    ConnectionState, Controller, ControllerConfig, ControllerEvent, DiscoveredDevice, GattProfile,
-    GestureConfig, HapticPattern, HeadsetJackState, ImuConfig, InputEvent, Joy2Error, Joy2Manager,
-    MouseAxisLock, MouseConfig, NfcEvent, Orientation, PairConnectionState, PairSide, PairedConfig,
-    PairedEvent, PairedJoyCon2, PlayerLedMask, PlayerLedPattern, ScanFilter, Transport, WriteMode,
+    AdvertisementMode, AudioEvent, BleConnection, BleScanner, BondResult, BtAddress, Button,
+    Buttons, CharProperties, ChordMode, ChordRule, ConnectionState, Controller, ControllerConfig,
+    ControllerEvent, DiscoveredDevice, GattProfile, GestureConfig, HapticPattern, HapticPreset,
+    HeadsetJackState, ImuConfig, InputEvent, Joy2Error, Joy2Manager, MouseAxisLock, MouseConfig,
+    NfcEvent, Orientation, PairConnectionState, PairSide, PairedConfig, PairedEvent, PairedJoyCon2,
+    PlayerLedMask, PlayerLedPattern, ScanFilter, Transport, WriteMode,
+    detect_local_bluetooth_address,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -71,7 +73,7 @@ enum Commands {
         #[arg(long)]
         id: Option<String>,
         /// BLE scan timeout in seconds when locating the target device
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 10)]
         scan_timeout: u64,
         /// Optional capture duration in seconds (defaults to running until Ctrl-C)
         #[arg(long)]
@@ -104,7 +106,7 @@ enum Commands {
         #[arg(long)]
         id: Option<String>,
         /// BLE scan timeout in seconds when locating the target device
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 10)]
         scan_timeout: u64,
         /// Physical controller grip orientation
         #[arg(long, value_enum, default_value_t = OrientationArg::Vertical)]
@@ -154,6 +156,27 @@ enum Commands {
         /// Read and apply factory analog stick calibration from SPI flash upon connecting
         #[arg(long)]
         factory_cal: bool,
+        /// Write `0x15` host bond after connecting so pressing any button wakes and reconnects without SYNC
+        #[arg(long)]
+        bond: bool,
+        /// Override host Bluetooth MAC (`AA:BB:CC:DD:EE:FF`) used with --bond
+        #[arg(long)]
+        host_mac: Option<String>,
+    },
+    /// Remember this computer on controller flash (`0x15` bonding) so any button wakes & reconnects without SYNC
+    Bond {
+        /// Optional device ID (or unique prefix) from `joy2-cli scan` (single controller mode)
+        #[arg(long)]
+        id: Option<String>,
+        /// Bond one Joy-Con 2 (L) and one Joy-Con 2 (R) together as a pair
+        #[arg(long)]
+        pair: bool,
+        /// Override local Bluetooth MAC (`AA:BB:CC:DD:EE:FF`) instead of auto-detecting
+        #[arg(long)]
+        host_mac: Option<String>,
+        /// BLE scan timeout in seconds when locating controllers
+        #[arg(long, default_value_t = 15)]
+        scan_timeout: u64,
     },
     /// Read SPI flash factory identity, hardware RGB colors, and stick calibration bounds
     Info {
@@ -161,7 +184,7 @@ enum Commands {
         #[arg(long)]
         id: Option<String>,
         /// BLE scan timeout in seconds when locating the target device
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 10)]
         scan_timeout: u64,
         /// Optional output JSON file path to save a `ControllerProfile` snapshot
         #[arg(long)]
@@ -176,7 +199,7 @@ enum Commands {
         #[arg(long)]
         right_id: Option<String>,
         /// BLE scan timeout in seconds when locating controllers
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 10)]
         scan_timeout: u64,
         /// Enable IMU and optical mouse sensors on both halves
         #[arg(long)]
@@ -205,6 +228,12 @@ enum Commands {
         /// Minimum interval in milliseconds between printed `[L-IMU]`/`[R-IMU]` lines
         #[arg(long, default_value_t = 250)]
         imu_interval_ms: u64,
+        /// Write `0x15` host bond to both halves so pressing any button wakes and reconnects without SYNC
+        #[arg(long)]
+        bond: bool,
+        /// Override host Bluetooth MAC (`AA:BB:CC:DD:EE:FF`) used with --bond
+        #[arg(long)]
+        host_mac: Option<String>,
     },
     /// Probe NFC processor state (Joy-Con 2 (R) / ProCon 2), send raw 0x91 vendor commands, or parse a 540-byte NTAG215 dump
     Nfc {
@@ -212,7 +241,7 @@ enum Commands {
         #[arg(long)]
         id: Option<String>,
         /// BLE scan timeout in seconds when locating the target device
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 10)]
         scan_timeout: u64,
         /// Parse an offline 540-byte NTAG215 / amiibo binary dump without connecting over BLE
         #[arg(long)]
@@ -233,7 +262,7 @@ enum Commands {
         #[arg(long)]
         id: Option<String>,
         /// BLE scan timeout in seconds when locating the target device
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 10)]
         scan_timeout: u64,
         /// Optional feature activation mask (hex, e.g. `0xFF`) in addition to subscribing to `7492866c-...`
         #[arg(long)]
@@ -315,6 +344,8 @@ struct MonitorOptions {
     twist_dial: bool,
     imu_interval_ms: u64,
     factory_cal: bool,
+    bond: bool,
+    host_mac: Option<String>,
 }
 
 struct PairOptions {
@@ -330,6 +361,8 @@ struct PairOptions {
     charging_grip: bool,
     show_sticks: bool,
     imu_interval_ms: u64,
+    bond: bool,
+    host_mac: Option<String>,
 }
 
 struct MonitorDisplay {
@@ -424,6 +457,8 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
             twist_dial,
             imu_interval_ms,
             factory_cal,
+            bond,
+            host_mac,
         } => {
             cmd_monitor(MonitorOptions {
                 id,
@@ -444,9 +479,17 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
                 twist_dial,
                 imu_interval_ms,
                 factory_cal,
+                bond,
+                host_mac,
             })
             .await
         }
+        Commands::Bond {
+            id,
+            pair,
+            host_mac,
+            scan_timeout,
+        } => cmd_bond(id, pair, host_mac, scan_timeout).await,
         Commands::Info {
             id,
             scan_timeout,
@@ -465,6 +508,8 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
             charging_grip,
             show_sticks,
             imu_interval_ms,
+            bond,
+            host_mac,
         } => {
             cmd_pair(PairOptions {
                 left_id,
@@ -479,6 +524,8 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
                 charging_grip,
                 show_sticks,
                 imu_interval_ms,
+                bond,
+                host_mac,
             })
             .await
         }
@@ -534,19 +581,18 @@ async fn cmd_info(
         target_kinds: None,
     };
 
-    println!("Scanning for Switch 2 controller ({scan_timeout_secs}s)...");
-    let devices = manager
-        .scan_with_filter(filter, Duration::from_secs(scan_timeout_secs))
+    println!(
+        "Scanning for Switch 2 controller (connecting on detection, up to {scan_timeout_secs}s)..."
+    );
+    let (target, controller, _events) = manager
+        .connect_first_matching(
+            filter,
+            Duration::from_secs(scan_timeout_secs),
+            |d| id_query_matches(d, id.as_deref()),
+            ControllerConfig::default(),
+        )
         .await?;
-
-    let Some(target) = select_target_device(&devices, id.as_deref())? else {
-        return Ok(());
-    };
-
-    println!("Connecting to {} [{}]...", target.id, target.kind);
-    let controller = manager
-        .connect(&target.id, ControllerConfig::default())
-        .await?;
+    println!("Connected to {} [{}].", target.id, target.kind);
 
     let info_res = controller.read_factory_info().await;
     let cal_res = controller.read_factory_stick_calibration().await;
@@ -628,18 +674,28 @@ async fn cmd_scan(timeout_secs: u64, all: bool) -> Result<(), Joy2Error> {
         }
     );
 
-    let devices = scanner
-        .discover(filter, Duration::from_secs(timeout_secs))
+    let mut stream = scanner
+        .discover_stream(filter, Duration::from_secs(timeout_secs))
         .await?;
 
-    if devices.is_empty() {
+    let mut count = 0usize;
+    while let Some(dev) = stream.next().await {
+        count += 1;
+        if count == 1 {
+            println!();
+        }
+        print_device_entry(count, &dev);
+    }
+    drop(stream);
+    let _ = scanner.stop_scan().await;
+
+    if count == 0 {
         println!("\nNo matching BLE devices found.");
         print_no_device_hints(all);
         return Ok(());
     }
 
-    println!("\nDiscovered {} device(s):", devices.len());
-    print_device_list(&devices);
+    println!("\nDiscovered {count} device(s).");
     Ok(())
 }
 
@@ -667,6 +723,11 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
     let show_imu = opts.sensors || opts.imu || opts.twist_dial || opts.feature_mask.is_some();
     let show_mouse = opts.sensors || opts.mouse || opts.mouse_slider || opts.feature_mask.is_some();
     let active_mask = parsed_mask.or_else(|| (show_imu || show_mouse).then_some(FeatureMask::ALL));
+    let bond_host = if opts.bond {
+        Some(resolve_host_mac(opts.host_mac.as_deref()).await?)
+    } else {
+        None
+    };
 
     let manager = Joy2Manager::new().await?;
     let filter = ScanFilter {
@@ -675,16 +736,9 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
     };
 
     println!(
-        "Scanning for Switch 2 controller ({}s)...",
+        "Scanning for Switch 2 controller (connecting on detection, up to {}s)...",
         opts.scan_timeout_secs
     );
-    let devices = manager
-        .scan_with_filter(filter, Duration::from_secs(opts.scan_timeout_secs))
-        .await?;
-
-    let Some(target) = select_target_device(&devices, opts.id.as_deref())? else {
-        return Ok(());
-    };
 
     let mut cfg = ControllerConfig::default()
         .with_orientation(opts.orientation)
@@ -744,8 +798,24 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
             mode: ChordMode::DelayedOnRelease,
         });
 
-    println!("Connecting to {} [{}]...", target.id, target.kind);
-    let (controller, mut events) = manager.connect_with_events(&target.id, cfg).await?;
+    let requested_id = opts.id.clone();
+    let (target, controller, mut events) = manager
+        .connect_first_matching(
+            filter,
+            Duration::from_secs(opts.scan_timeout_secs),
+            move |d| id_query_matches(d, requested_id.as_deref()),
+            cfg,
+        )
+        .await?;
+    println!(
+        "Connecting/connected {} [{}] (adv={})...",
+        target.id,
+        target.kind,
+        format_advertisement_mode(&target)
+    );
+    if let Some(host) = bond_host {
+        bond_single_if_needed(&controller, &target, host).await?;
+    }
     let caps = controller.capabilities();
     println!(
         "Connected: {} | orientation={:?} | sticks=({},{}) | leds={} | mouse={} | imu={} | nfc={}",
@@ -854,40 +924,14 @@ async fn cmd_pair(opts: PairOptions) -> Result<(), Joy2Error> {
         .map(parse_hex_u8)
         .transpose()
         .map_err(Joy2Error::Transport)?;
+    let bond_host = if opts.bond {
+        Some(resolve_host_mac(opts.host_mac.as_deref()).await?)
+    } else {
+        None
+    };
 
     let show_sensors = opts.sensors || opts.mouse_slider;
     let manager = Joy2Manager::new().await?;
-    let filter = ScanFilter {
-        include_all_ble: opts.left_id.is_some() || opts.right_id.is_some(),
-        target_kinds: None,
-    };
-
-    println!(
-        "Scanning for Joy-Con 2 (L) & Joy-Con 2 (R) ({}s)...",
-        opts.scan_timeout_secs
-    );
-    let devices = manager
-        .scan_with_filter(filter, Duration::from_secs(opts.scan_timeout_secs))
-        .await?;
-
-    let Some(left_dev) = select_kind_device(
-        &devices,
-        DeviceKind::JoyCon2Left,
-        opts.left_id.as_deref(),
-        "--left-id",
-    )?
-    else {
-        return Ok(());
-    };
-    let Some(right_dev) = select_kind_device(
-        &devices,
-        DeviceKind::JoyCon2Right,
-        opts.right_id.as_deref(),
-        "--right-id",
-    )?
-    else {
-        return Ok(());
-    };
 
     let mut half_cfg = ControllerConfig::default();
     if show_sensors {
@@ -928,9 +972,19 @@ async fn cmd_pair(opts: PairOptions) -> Result<(), Joy2Error> {
             mode: ChordMode::Immediate,
         });
 
-    println!("Connecting pair: L={} | R={}...", left_dev.id, right_dev.id);
-    let (pair, mut events) =
-        PairedJoyCon2::connect(&manager, &left_dev.id, &right_dev.id, half_cfg, pair_cfg).await?;
+    println!(
+        "Scanning for Joy-Con 2 (L) & (R) (connecting immediately as each appears, up to {}s)...",
+        opts.scan_timeout_secs
+    );
+    let (pair, mut events) = PairedJoyCon2::scan_and_connect_filtered(
+        &manager,
+        opts.left_id.as_deref(),
+        opts.right_id.as_deref(),
+        Duration::from_secs(opts.scan_timeout_secs),
+        half_cfg,
+        pair_cfg,
+    )
+    .await?;
 
     let caps = pair.capabilities();
     println!(
@@ -942,6 +996,11 @@ async fn cmd_pair(opts: PairOptions) -> Result<(), Joy2Error> {
         caps.buttons.contains(Buttons::GL | Buttons::GR),
         caps.has_nfc,
     );
+    if let Some(host) = bond_host {
+        let (res_l, res_r) = pair.bond_to_host(host).await?;
+        print_bond_result("Left", &res_l);
+        print_bond_result("Right", &res_r);
+    }
 
     if opts.blink_leds {
         let mask =
@@ -1026,37 +1085,6 @@ async fn cmd_pair(opts: PairOptions) -> Result<(), Joy2Error> {
     pair.sleep_and_disconnect().await?;
     println!("Paired session disconnected.");
     Ok(())
-}
-
-fn select_kind_device<'a>(
-    devices: &'a [DiscoveredDevice],
-    expected_kind: DeviceKind,
-    requested_id: Option<&str>,
-    flag_name: &str,
-) -> Result<Option<&'a DiscoveredDevice>, Joy2Error> {
-    if let Some(id) = requested_id {
-        return select_target_device(devices, Some(id));
-    }
-
-    let matching: Vec<&DiscoveredDevice> =
-        devices.iter().filter(|d| d.kind == expected_kind).collect();
-    match matching.len() {
-        0 => {
-            println!(
-                "Could not find {expected_kind} during scan (put it in sync pairing mode or pass `{flag_name}`)."
-            );
-            print_no_device_hints(false);
-            Ok(None)
-        }
-        1 => Ok(Some(matching[0])),
-        _ => {
-            println!("Multiple {expected_kind} candidates found; specify `{flag_name} <ID>`:");
-            for dev in matching {
-                println!("  - {} ({})", dev.id, dev.kind);
-            }
-            Ok(None)
-        }
-    }
 }
 
 fn print_monitor_event(ev: &ControllerEvent, display: &mut MonitorDisplay) {
@@ -1239,18 +1267,29 @@ async fn connect_single_controller(
         target_kinds: None,
     };
 
-    println!("Scanning for Switch 2 controller ({scan_timeout_secs}s)...");
-    let devices = manager
-        .scan_with_filter(filter, Duration::from_secs(scan_timeout_secs))
-        .await?;
-
-    let Some(target) = select_target_device(&devices, id)? else {
-        return Ok(None);
-    };
-
-    println!("Connecting to {} [{}]...", target.id, target.kind);
-    let controller = manager.connect(&target.id, config).await?;
-    Ok(Some(controller))
+    println!(
+        "Scanning for Switch 2 controller (connecting on detection, up to {scan_timeout_secs}s)..."
+    );
+    match manager
+        .connect_first_matching(
+            filter,
+            Duration::from_secs(scan_timeout_secs),
+            |d| id_query_matches(d, id),
+            config,
+        )
+        .await
+    {
+        Ok((target, controller, _events)) => {
+            println!("Connected to {} [{}].", target.id, target.kind);
+            Ok(Some(controller))
+        }
+        Err(Joy2Error::DeviceNotFound(_)) => {
+            println!("No matching Switch 2 controller found.");
+            print_no_device_hints(false);
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn cmd_nfc(opts: NfcOptions) -> Result<(), Joy2Error> {
@@ -1653,14 +1692,25 @@ async fn cmd_probe(opts: ProbeOptions) -> Result<(), Joy2Error> {
     };
 
     println!(
-        "Scanning for target device ({}s)...",
+        "Scanning for target device (connecting on detection, up to {}s)...",
         opts.scan_timeout_secs
     );
-    let devices = scanner
-        .discover(filter, Duration::from_secs(opts.scan_timeout_secs))
+    let mut stream = scanner
+        .discover_stream(filter, Duration::from_secs(opts.scan_timeout_secs))
         .await?;
+    let mut target: Option<DiscoveredDevice> = None;
+    while let Some(dev) = stream.next().await {
+        if id_query_matches(&dev, opts.id.as_deref()) {
+            target = Some(dev);
+            break;
+        }
+    }
+    drop(stream);
+    let _ = scanner.stop_scan().await;
 
-    let Some(target) = select_target_device(&devices, opts.id.as_deref())? else {
+    let Some(target) = target else {
+        println!("No matching Switch 2 controllers found.");
+        print_no_device_hints(opts.id.is_some());
         return Ok(());
     };
 
@@ -1686,7 +1736,7 @@ async fn cmd_probe(opts: ProbeOptions) -> Result<(), Joy2Error> {
         raw_cmds,
         diff_only: opts.diff_only,
     };
-    let probe_result = run_probe_session(conn.as_mut(), target, parsed_opts).await;
+    let probe_result = run_probe_session(conn.as_mut(), &target, parsed_opts).await;
 
     let _ = conn.disconnect().await;
     probe_result
@@ -2026,46 +2076,175 @@ fn open_capture_writer(
     Ok(Some(BufWriter::new(file)))
 }
 
-fn select_target_device<'a>(
-    devices: &'a [DiscoveredDevice],
-    requested_id: Option<&str>,
-) -> Result<Option<&'a DiscoveredDevice>, Joy2Error> {
-    match requested_id {
-        Some(query) => {
-            if let Some(exact) = devices.iter().find(|d| d.id.as_str() == query) {
-                return Ok(Some(exact));
-            }
-            let prefix_matches: Vec<&DiscoveredDevice> = devices
-                .iter()
-                .filter(|d| d.id.as_str().starts_with(query))
-                .collect();
-            match prefix_matches.len() {
-                0 => Err(Joy2Error::DeviceNotFound(query.to_owned())),
-                1 => Ok(Some(prefix_matches[0])),
-                _ => {
-                    println!("Multiple devices match prefix `{query}`:");
-                    for dev in prefix_matches {
-                        println!("  - {} ({})", dev.id, dev.kind);
-                    }
-                    Err(Joy2Error::DeviceNotFound(format!(
-                        "ambiguous ID prefix `{query}`"
-                    )))
-                }
-            }
+fn id_query_matches(dev: &DiscoveredDevice, query: Option<&str>) -> bool {
+    let Some(q) = query else {
+        return true;
+    };
+    let trimmed = q.trim();
+    dev.id.as_str() == trimmed
+        || dev
+            .id
+            .as_str()
+            .to_ascii_lowercase()
+            .starts_with(&trimmed.to_ascii_lowercase())
+}
+
+fn format_advertisement_mode(dev: &DiscoveredDevice) -> String {
+    match dev.advertisement_mode() {
+        AdvertisementMode::Pairing => "SYNC Pairing".to_owned(),
+        AdvertisementMode::Reconnect {
+            target_host,
+            wake_console: true,
+        } => format!("Home-Wake -> {target_host}"),
+        AdvertisementMode::Reconnect {
+            target_host,
+            wake_console: false,
+        } => format!("Button-Wake -> {target_host}"),
+        AdvertisementMode::Unknown => "Unknown".to_owned(),
+    }
+}
+
+async fn resolve_host_mac(override_mac: Option<&str>) -> Result<BtAddress, Joy2Error> {
+    if let Some(raw) = override_mac {
+        let addr = BtAddress::parse(raw).map_err(|e| Joy2Error::Transport(e.to_string()))?;
+        if addr.is_zero() {
+            return Err(Joy2Error::Transport(
+                "host Bluetooth MAC cannot be 00:00:00:00:00:00".into(),
+            ));
         }
-        None => match devices.len() {
-            0 => {
-                println!("No Switch 2 controllers found.");
-                print_no_device_hints(false);
-                Ok(None)
-            }
-            1 => Ok(Some(&devices[0])),
-            _ => {
-                println!("Multiple Switch 2 controllers found. Specify one with `--id <ID>`:");
-                print_device_list(devices);
-                Ok(None)
-            }
-        },
+        return Ok(addr);
+    }
+    tokio::task::spawn_blocking(detect_local_bluetooth_address)
+        .await
+        .map_err(|e| Joy2Error::Transport(format!("host BT detection task failed: {e}")))?
+}
+
+fn print_bond_result(label: &str, res: &BondResult) {
+    let ctrl_str = res
+        .controller_address
+        .map_or_else(|| "unknown".to_owned(), |a| a.to_string());
+    println!(
+        "Bonded {label} to host {} (controller MAC: {ctrl_str}).",
+        res.host_address
+    );
+}
+
+async fn bond_single_if_needed(
+    controller: &Controller,
+    dev: &DiscoveredDevice,
+    host: BtAddress,
+) -> Result<(), Joy2Error> {
+    if let AdvertisementMode::Reconnect { target_host, .. } = dev.advertisement_mode()
+        && target_host == host
+    {
+        println!("Controller already bonded to this host ({host}); skipping flash write.");
+        return Ok(());
+    }
+    let res = controller.bond_to_host(host).await?;
+    print_bond_result(&controller.kind().to_string(), &res);
+    Ok(())
+}
+
+async fn cmd_bond(
+    id: Option<String>,
+    pair: bool,
+    host_mac: Option<String>,
+    scan_timeout_secs: u64,
+) -> Result<(), Joy2Error> {
+    let host = resolve_host_mac(host_mac.as_deref()).await?;
+    println!("Target host Bluetooth MAC: {host}");
+    println!(
+        "Note: Switch 2 controllers remember 1 primary host at a time. Bonding replaces your Switch 2 console pairing until re-synced to the console."
+    );
+
+    let manager = Joy2Manager::new().await?;
+    if pair {
+        println!("Hold SYNC on Joy-Con 2 (L) and (R) (scanning up to {scan_timeout_secs}s)...");
+        let (paired, _) = PairedJoyCon2::scan_and_connect_filtered(
+            &manager,
+            id.as_deref(),
+            None,
+            Duration::from_secs(scan_timeout_secs),
+            ControllerConfig::default(),
+            PairedConfig::default(),
+        )
+        .await?;
+        let (res_l, res_r) = paired.bond_to_host(host).await?;
+        print_bond_result("Joy-Con 2 (L)", &res_l);
+        print_bond_result("Joy-Con 2 (R)", &res_r);
+        let _ = paired.set_player_leds(PlayerLedMask::LED_1.bits()).await;
+        let _ = paired
+            .play_haptic_pattern(HapticPattern::Single(HapticPreset::Connect))
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        paired.sleep_and_disconnect().await?;
+    } else {
+        println!("Hold SYNC on your Switch 2 controller (scanning up to {scan_timeout_secs}s)...");
+        let filter = ScanFilter {
+            include_all_ble: id.is_some(),
+            target_kinds: None,
+        };
+        let requested = id.clone();
+        let (target, controller, _) = manager
+            .connect_first_matching(
+                filter,
+                Duration::from_secs(scan_timeout_secs),
+                move |d| id_query_matches(d, requested.as_deref()),
+                ControllerConfig::default(),
+            )
+            .await?;
+        println!(
+            "Connected to {} [{}] (adv={}). Writing 0x15 host bond...",
+            target.id,
+            target.kind,
+            format_advertisement_mode(&target)
+        );
+        let res = controller.bond_to_host(host).await?;
+        print_bond_result(&controller.kind().to_string(), &res);
+        let _ = controller.set_player_led_mask(PlayerLedMask::LED_1).await;
+        let _ = controller.play_haptic(HapticPreset::Connect).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        controller.sleep_and_disconnect().await?;
+    }
+
+    println!(
+        "\nDone! Controller placed into standby. Next time, press ANY button (no SYNC needed) while scanning to reconnect!"
+    );
+    Ok(())
+}
+
+fn print_device_entry(index: usize, dev: &DiscoveredDevice) {
+    let name = dev
+        .advertisement
+        .local_name
+        .as_deref()
+        .unwrap_or("<unnamed>");
+    let rssi = dev
+        .advertisement
+        .rssi
+        .map_or_else(|| "n/a".to_owned(), |r| format!("{r} dBm"));
+    let mode = format_advertisement_mode(dev);
+    println!(
+        "[{index}] {} | kind={} | mode={mode} | name=\"{}\" | rssi={}",
+        dev.id, dev.kind, name, rssi
+    );
+    if !dev.advertisement.service_uuids.is_empty() {
+        let svcs: Vec<String> = dev
+            .advertisement
+            .service_uuids
+            .iter()
+            .map(Uuid::to_string)
+            .collect();
+        println!("    services: {}", svcs.join(", "));
+    }
+    if !dev.advertisement.manufacturer_data.is_empty() {
+        let mfg: Vec<String> = dev
+            .advertisement
+            .manufacturer_data
+            .iter()
+            .map(|(cid, data)| format!("{cid:#06x}: {}", hex::encode(data)))
+            .collect();
+        println!("    mfg_data: {}", mfg.join(" | "));
     }
 }
 
@@ -2118,46 +2297,6 @@ fn resolve_subscription_targets(
         .filter(|c| is_subscribable(c.properties))
         .map(|c| c.uuid)
         .collect())
-}
-
-fn print_device_list(devices: &[DiscoveredDevice]) {
-    for (idx, dev) in devices.iter().enumerate() {
-        let name = dev
-            .advertisement
-            .local_name
-            .as_deref()
-            .unwrap_or("<unnamed>");
-        let rssi = dev
-            .advertisement
-            .rssi
-            .map_or_else(|| "n/a".to_owned(), |r| format!("{r} dBm"));
-        println!(
-            "[{}] {} | kind={} | name=\"{}\" | rssi={}",
-            idx + 1,
-            dev.id,
-            dev.kind,
-            name,
-            rssi
-        );
-        if !dev.advertisement.service_uuids.is_empty() {
-            let svcs: Vec<String> = dev
-                .advertisement
-                .service_uuids
-                .iter()
-                .map(Uuid::to_string)
-                .collect();
-            println!("    services: {}", svcs.join(", "));
-        }
-        if !dev.advertisement.manufacturer_data.is_empty() {
-            let mfg: Vec<String> = dev
-                .advertisement
-                .manufacturer_data
-                .iter()
-                .map(|(cid, data)| format!("{cid:#06x}: {}", hex::encode(data)))
-                .collect();
-            println!("    mfg_data: {}", mfg.join(" | "));
-        }
-    }
 }
 
 fn print_gatt_profile(profile: &GattProfile, kind: DeviceKind) {
@@ -2443,7 +2582,9 @@ fn parse_spi_read_spec(raw: &str) -> Result<(u32, u8), String> {
 
 fn print_no_device_hints(scanned_all: bool) {
     eprintln!("Hints:");
-    eprintln!("  1. Hold the controller's SYNC button until the player LEDs flash.");
+    eprintln!(
+        "  1. If previously bonded via `joy2-cli bond`, press ANY button; otherwise hold SYNC until LEDs flash."
+    );
     eprintln!("  2. Do NOT pair the controller in macOS/Windows Bluetooth settings beforehand.");
     eprintln!(
         "  3. On macOS, ensure your Terminal/IDE is allowed under System Settings > Privacy & Security > Bluetooth."

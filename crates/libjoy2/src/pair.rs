@@ -1,17 +1,20 @@
 //! Virtual dual-controller pairing uniting Joy-Con 2 (L) and (R) into one logical gamepad.
 
+use crate::bond::{BondResult, detect_local_bluetooth_address};
 use crate::controller::{
     ConnectionState, Controller, ControllerConfig, ControllerEvent, FactoryStickCalibrations,
     HapticPattern, PlayerLedPattern,
 };
 use crate::error::Joy2Error;
 use crate::manager::Joy2Manager;
-use crate::transport::{DeviceId, Transport};
+use crate::transport::{DeviceId, DiscoveredDevice, ScanFilter, Transport};
+use futures::{FutureExt, StreamExt};
 use joy2_input::{
     Buttons, Capabilities, ChordRule, DeadzoneConfig, DecodedInputReport, DeviceKind, DialConfig,
     DirectionConfig, GestureConfig, ImuState, InputEvent, InputPipeline, InputPipelineConfig,
     InputSnapshot, MouseState, PowerInfo, StickCalibration, StickRaw, StickSide,
 };
+use joy2_protocol::BtAddress;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -308,6 +311,140 @@ impl PairedJoyCon2 {
         }
     }
 
+    /// Continuously scans up to `timeout` and connects immediately as Joy-Con 2 (L) and (R) are detected.
+    pub async fn scan_and_connect<T: Transport>(
+        manager: &Joy2Manager<T>,
+        timeout: Duration,
+        half_config: ControllerConfig,
+        pair_config: PairedConfig,
+    ) -> Result<(Self, broadcast::Receiver<PairedEvent>), Joy2Error> {
+        Self::scan_and_connect_filtered(manager, None, None, timeout, half_config, pair_config)
+            .await
+    }
+
+    /// Scans up to `timeout` (optionally filtering by L/R ID prefixes) and connects each half
+    /// immediately upon detection rather than waiting for the full scan timeout.
+    pub async fn scan_and_connect_filtered<T: Transport>(
+        manager: &Joy2Manager<T>,
+        left_id_prefix: Option<&str>,
+        right_id_prefix: Option<&str>,
+        timeout: Duration,
+        half_config: ControllerConfig,
+        pair_config: PairedConfig,
+    ) -> Result<(Self, broadcast::Receiver<PairedEvent>), Joy2Error> {
+        let deadline = Instant::now() + timeout;
+        let half_cfg = half_config.with_emit_raw_reports(true);
+        let has_explicit_prefix = left_id_prefix.is_some() || right_id_prefix.is_some();
+        let initial_filter = ScanFilter {
+            include_all_ble: has_explicit_prefix,
+            target_kinds: if has_explicit_prefix {
+                None
+            } else {
+                Some(vec![DeviceKind::JoyCon2Left, DeviceKind::JoyCon2Right])
+            },
+        };
+
+        let mut stream = manager.scan_stream(initial_filter, timeout).await?;
+        let mut first_dev: Option<DiscoveredDevice> = None;
+        let mut drained: Vec<DiscoveredDevice> = Vec::new();
+        while let Some(dev) = stream.next().await {
+            if matches_any_pair_side(&dev, left_id_prefix, right_id_prefix) {
+                first_dev = Some(dev);
+                while let Some(Some(extra)) = stream.next().now_or_never() {
+                    drained.push(extra);
+                }
+                break;
+            }
+        }
+        drop(stream);
+        let _ = manager.stop_scan().await;
+
+        let first_dev = first_dev.ok_or_else(|| {
+            Joy2Error::DeviceNotFound(
+                "no Joy-Con 2 controller discovered before scan timeout".into(),
+            )
+        })?;
+
+        let (first_ctrl, first_events) = manager
+            .connect_with_events(&first_dev.id, half_cfg.clone())
+            .await?;
+        let first_kind = first_ctrl.kind();
+        let (needed_kind, needed_prefix) = match first_kind {
+            DeviceKind::JoyCon2Left => (DeviceKind::JoyCon2Right, right_id_prefix),
+            DeviceKind::JoyCon2Right => (DeviceKind::JoyCon2Left, left_id_prefix),
+            other => {
+                let _ = first_ctrl.disconnect().await;
+                return Err(Joy2Error::HandshakeFailed(format!(
+                    "expected Joy-Con 2 (L) or (R) while pairing, connected {other}"
+                )));
+            }
+        };
+
+        let second_dev = if let Some(cached) = drained
+            .into_iter()
+            .find(|d| d.id != first_dev.id && matches_pair_side(d, needed_kind, needed_prefix))
+        {
+            cached
+        } else {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = first_ctrl.disconnect().await;
+                return Err(Joy2Error::DeviceNotFound(format!(
+                    "{needed_kind} not discovered before scan timeout"
+                )));
+            }
+            let second_filter = ScanFilter {
+                include_all_ble: needed_prefix.is_some(),
+                target_kinds: if needed_prefix.is_some() {
+                    None
+                } else {
+                    Some(vec![needed_kind])
+                },
+            };
+            match manager
+                .scan_first_matching(second_filter, remaining, |d| {
+                    d.id != first_dev.id && matches_pair_side(d, needed_kind, needed_prefix)
+                })
+                .await
+            {
+                Ok(dev) => dev,
+                Err(err) => {
+                    let _ = first_ctrl.disconnect().await;
+                    return Err(err);
+                }
+            }
+        };
+
+        let (second_ctrl, second_events) =
+            match manager.connect_with_events(&second_dev.id, half_cfg).await {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = first_ctrl.disconnect().await;
+                    return Err(err);
+                }
+            };
+
+        let (left, left_events, right, right_events) = match first_kind {
+            DeviceKind::JoyCon2Left => (first_ctrl, first_events, second_ctrl, second_events),
+            DeviceKind::JoyCon2Right => (second_ctrl, second_events, first_ctrl, first_events),
+            _ => unreachable!("checked above"),
+        };
+
+        match Self::from_controllers(
+            left.clone(),
+            left_events,
+            right.clone(),
+            right_events,
+            pair_config,
+        ) {
+            Ok(pair) => Ok(pair),
+            Err(err) => {
+                let _ = tokio::join!(left.disconnect(), right.disconnect());
+                Err(err)
+            }
+        }
+    }
+
     #[must_use]
     pub const fn left(&self) -> &Controller {
         &self.left
@@ -435,6 +572,25 @@ impl PairedJoyCon2 {
             let _ = reply_rx.await;
         }
         r_l.and(r_r)
+    }
+
+    /// Bonds both Joy-Con 2 (L) and (R) to `host` so pressing any button on either half wakes
+    /// and advertises for `host` without holding SYNC (`` `[実機検証済み]` ``).
+    pub async fn bond_to_host(
+        &self,
+        host: BtAddress,
+    ) -> Result<(BondResult, BondResult), Joy2Error> {
+        let (r_l, r_r) = tokio::join!(self.left.bond_to_host(host), self.right.bond_to_host(host));
+        Ok((r_l?, r_r?))
+    }
+
+    /// Detects the local host Bluetooth adapter address and bonds both Joy-Con 2 halves to it
+    /// (`` `[実機検証済み]` ``).
+    pub async fn bond_to_this_host(&self) -> Result<(BondResult, BondResult), Joy2Error> {
+        let host = tokio::task::spawn_blocking(detect_local_bluetooth_address)
+            .await
+            .map_err(|e| Joy2Error::Transport(format!("host BT detection task failed: {e}")))??;
+        self.bond_to_host(host).await
     }
 
     /// Gracefully disconnects both Joy-Con 2 halves.
@@ -923,6 +1079,39 @@ fn build_merged_report(
         nfc_status: None,
         mouse: None,
         motion: None,
+    }
+}
+
+fn id_matches_prefix(id: &DeviceId, query: Option<&str>) -> bool {
+    let Some(q) = query else {
+        return true;
+    };
+    let trimmed = q.trim();
+    id.as_str() == trimmed
+        || id
+            .as_str()
+            .to_ascii_lowercase()
+            .starts_with(&trimmed.to_ascii_lowercase())
+}
+
+fn matches_pair_side(dev: &DiscoveredDevice, kind: DeviceKind, prefix: Option<&str>) -> bool {
+    (dev.kind == kind || (dev.kind == DeviceKind::Unknown && prefix.is_some()))
+        && id_matches_prefix(&dev.id, prefix)
+}
+
+fn matches_any_pair_side(
+    dev: &DiscoveredDevice,
+    left_prefix: Option<&str>,
+    right_prefix: Option<&str>,
+) -> bool {
+    match dev.kind {
+        DeviceKind::JoyCon2Left => id_matches_prefix(&dev.id, left_prefix),
+        DeviceKind::JoyCon2Right => id_matches_prefix(&dev.id, right_prefix),
+        DeviceKind::Unknown => {
+            (left_prefix.is_some() && id_matches_prefix(&dev.id, left_prefix))
+                || (right_prefix.is_some() && id_matches_prefix(&dev.id, right_prefix))
+        }
+        _ => false,
     }
 }
 

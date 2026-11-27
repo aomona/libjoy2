@@ -3,15 +3,15 @@
 use crate::error::Joy2Error;
 use crate::transport::{
     BleConnection, BleScanner, CharProperties, CharacteristicInfo, DeviceId, DiscoveredDevice,
-    GattProfile, NotificationPacket, NotificationStream, ScanFilter, ServiceInfo, Transport,
-    WriteMode,
+    DiscoveryStream, GattProfile, NotificationPacket, NotificationStream, ScanFilter, ServiceInfo,
+    Transport, WriteMode,
 };
 use async_trait::async_trait;
 use futures::stream;
 use joy2_protocol::uuid::{
     COMMAND_RESPONSE, COMMAND_WRITE, PRIMARY_SERVICE, infer_kind_from_characteristics,
 };
-use joy2_protocol::{AdvertisementInfo, CaptureDirection, CaptureRecord, DeviceKind};
+use joy2_protocol::{AdvertisementInfo, BtAddress, CaptureDirection, CaptureRecord, DeviceKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,6 +38,8 @@ pub struct ReplayTransport {
     live_txs: Arc<Mutex<Vec<mpsc::UnboundedSender<NotificationPacket>>>>,
     keep_open: bool,
     expose_command_response: bool,
+    bond_controller_addr: Option<BtAddress>,
+    discover_delay: Duration,
 }
 
 impl ReplayTransport {
@@ -68,7 +70,32 @@ impl ReplayTransport {
             live_txs: Arc::new(Mutex::new(Vec::new())),
             keep_open: false,
             expose_command_response: false,
+            bond_controller_addr: None,
+            discover_delay: Duration::ZERO,
         }
+    }
+
+    /// Overrides the simulated BLE advertisement metadata yielded during discovery.
+    #[must_use]
+    pub fn with_advertisement(mut self, advertisement: AdvertisementInfo) -> Self {
+        self.advertisement = advertisement;
+        self
+    }
+
+    /// Responds automatically to `0x15` host bonding subcommands (`0x01`/`0x04`/`0x02`/`0x03`) on
+    /// [`COMMAND_RESPONSE`], reporting `controller_addr` in step 1.
+    #[must_use]
+    pub const fn with_bond_responder(mut self, controller_addr: BtAddress) -> Self {
+        self.expose_command_response = true;
+        self.bond_controller_addr = Some(controller_addr);
+        self
+    }
+
+    /// Simulates an advertisement arrival delay before [`BleScanner::discover_stream`] yields this device.
+    #[must_use]
+    pub const fn with_discover_delay(mut self, delay: Duration) -> Self {
+        self.discover_delay = delay;
+        self
     }
 
     /// Populates simulated SPI flash pages returned as `0x02 0x01 0x01 0x04` notifications on
@@ -161,6 +188,7 @@ impl ReplayTransport {
             live_txs: Arc::clone(&self.live_txs),
             keep_open: self.keep_open,
             expose_command_response: self.expose_command_response,
+            bond_controller_addr: self.bond_controller_addr,
             spi_tx: None,
             connected: true,
         }
@@ -189,13 +217,43 @@ impl BleScanner for ReplayScanner {
     async fn discover(
         &mut self,
         filter: ScanFilter,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<Vec<DiscoveredDevice>, Joy2Error> {
         Ok(self
             .transport
             .discovered_device(&filter)
+            .filter(|_| self.transport.discover_delay <= timeout)
             .into_iter()
             .collect())
+    }
+
+    async fn discover_stream(
+        &mut self,
+        filter: ScanFilter,
+        timeout: Duration,
+    ) -> Result<DiscoveryStream, Joy2Error> {
+        let candidate = self.transport.discovered_device(&filter);
+        let delay = self.transport.discover_delay;
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            if let Some(dev) = candidate
+                && delay <= timeout
+            {
+                if delay.is_zero() {
+                    let _ = tx.send(dev).await;
+                } else {
+                    tokio::select! {
+                        () = tx.closed() => {}
+                        () = tokio::time::sleep(delay) => {
+                            let _ = tx.send(dev).await;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Box::pin(stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|dev| (dev, rx))
+        })))
     }
 
     async fn connect(&self, id: &DeviceId) -> Result<Box<dyn BleConnection>, Joy2Error> {
@@ -250,13 +308,54 @@ impl BleScanner for MultiReplayScanner {
     async fn discover(
         &mut self,
         filter: ScanFilter,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<Vec<DiscoveredDevice>, Joy2Error> {
         Ok(self
             .devices
             .iter()
+            .filter(|dev| dev.discover_delay <= timeout)
             .filter_map(|dev| dev.discovered_device(&filter))
             .collect())
+    }
+
+    async fn discover_stream(
+        &mut self,
+        filter: ScanFilter,
+        timeout: Duration,
+    ) -> Result<DiscoveryStream, Joy2Error> {
+        let mut scheduled: Vec<(Duration, DiscoveredDevice)> = self
+            .devices
+            .iter()
+            .filter(|dev| dev.discover_delay <= timeout)
+            .filter_map(|dev| {
+                dev.discovered_device(&filter)
+                    .map(|d| (dev.discover_delay, d))
+            })
+            .collect();
+        scheduled.sort_by_key(|(delay, _)| *delay);
+
+        let (tx, rx) = mpsc::channel(scheduled.len().max(4));
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            for (delay, dev) in scheduled {
+                if tx.is_closed() {
+                    break;
+                }
+                if !delay.is_zero() {
+                    let target = start + delay;
+                    tokio::select! {
+                        () = tx.closed() => break,
+                        () = tokio::time::sleep_until(target) => {}
+                    }
+                }
+                if tx.send(dev).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Box::pin(stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|dev| (dev, rx))
+        })))
     }
 
     async fn connect(&self, id: &DeviceId) -> Result<Box<dyn BleConnection>, Joy2Error> {
@@ -277,6 +376,7 @@ pub struct ReplayConnection {
     live_txs: Arc<Mutex<Vec<mpsc::UnboundedSender<NotificationPacket>>>>,
     keep_open: bool,
     expose_command_response: bool,
+    bond_controller_addr: Option<BtAddress>,
     spi_tx: Option<mpsc::UnboundedSender<NotificationPacket>>,
     connected: bool,
 }
@@ -410,6 +510,48 @@ impl BleConnection for ReplayConnection {
                 for i in 0..req_len as usize {
                     payload.push(page.get(i).copied().unwrap_or(0xFF));
                 }
+                let _ = tx.send(NotificationPacket {
+                    characteristic: COMMAND_RESPONSE,
+                    payload,
+                });
+            }
+        }
+
+        if let (Some(ctrl_addr), Some(tx)) = (self.bond_controller_addr, self.spi_tx.as_ref())
+            && char_uuid == COMMAND_WRITE
+            && data.len() >= 8
+            && data[0] == 0x15
+            && data[1] == 0x91
+            && data[2] == 0x01
+        {
+            let subcmd = data[3];
+            let mut payload = vec![0x15, 0x01, 0x01, subcmd, 0x10, 0x78, 0x00, 0x00];
+            let matched = match subcmd {
+                0x01 => {
+                    payload.extend_from_slice(&[0x01, 0x00, 0x01]);
+                    payload.extend_from_slice(&ctrl_addr.to_le_bytes());
+                    true
+                }
+                0x04 => {
+                    payload.push(0x01);
+                    payload.extend_from_slice(&[
+                        0x5C, 0xF6, 0xEE, 0x79, 0x2C, 0xDF, 0x05, 0xE1, 0xBA, 0x2B, 0x63, 0x25,
+                        0xC4, 0x1A, 0x5F, 0x10,
+                    ]);
+                    true
+                }
+                0x02 => {
+                    payload.push(0x01);
+                    payload.extend_from_slice(&[0xAA; 16]);
+                    true
+                }
+                0x03 => {
+                    payload.push(0x01);
+                    true
+                }
+                _ => false,
+            };
+            if matched {
                 let _ = tx.send(NotificationPacket {
                     characteristic: COMMAND_RESPONSE,
                     payload,

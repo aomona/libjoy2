@@ -1,13 +1,14 @@
-use joy2_protocol::uuid::{COMMAND_WRITE, INPUT_JOYCON2_L, INPUT_JOYCON2_R};
+use joy2_protocol::uuid::{COMMAND_WRITE, INPUT_JOYCON2_L, INPUT_JOYCON2_R, PRIMARY_SERVICE};
 use joy2_protocol::{
-    CaptureDirection, CaptureRecord, SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL,
+    AdvertisementInfo, AdvertisementMode, BtAddress, CaptureDirection, CaptureRecord,
+    NINTENDO_BLE_COMPANY_ID, SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL,
 };
 use libjoy2::transport::mock::{MultiReplayTransport, ReplayTransport};
 use libjoy2::{
     Button, Buttons, ChordMode, ChordRule, ConnectionState, ControllerConfig, ControllerEvent,
     ControllerHub, DeviceId, DeviceKind, Direction8, HapticPattern, HapticPreset, HubEvent,
     InputEvent, Joy2Manager, PairConnectionState, PairSide, PairedConfig, PairedEvent,
-    PairedJoyCon2, StickCalibration, StickSide,
+    PairedJoyCon2, ScanFilter, StickCalibration, StickSide,
 };
 use std::collections::HashSet;
 use std::time::Duration;
@@ -442,4 +443,271 @@ async fn paired_joycon2_partial_disconnect_resets_only_lost_half_preserving_othe
         pair.snapshot().connection_state,
         PairConnectionState::Disconnected
     );
+}
+
+#[tokio::test]
+async fn paired_joycon2_scan_and_connect_connects_staggered_halves_immediately() {
+    let idle_l = jc2l_packet(1, 0x00, [0x00, 0x08, 0x80]);
+    let idle_r = jc2r_packet(1, 0x00, [0x00, 0x08, 0x80]);
+
+    let left_transport = ReplayTransport::from_records(
+        "jc2l-staggered",
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Left,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_L,
+            &idle_l,
+            None,
+        )],
+    )
+    .with_discover_delay(Duration::from_millis(20))
+    .with_keep_open(true);
+
+    let right_transport = ReplayTransport::from_records(
+        "jc2r-staggered",
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Right,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_R,
+            &idle_r,
+            None,
+        )],
+    )
+    .with_discover_delay(Duration::from_millis(80))
+    .with_keep_open(true);
+
+    let multi = MultiReplayTransport::new([left_transport.clone(), right_transport.clone()]);
+    let manager = Joy2Manager::with_transport(multi).with_min_connect_cooldown(Duration::ZERO);
+
+    let started = tokio::time::Instant::now();
+    let (pair, mut events) = PairedJoyCon2::scan_and_connect(
+        &manager,
+        Duration::from_secs(5),
+        ControllerConfig::default(),
+        PairedConfig::default(),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "expected staggered L+R pair to connect immediately, took {elapsed:?}"
+    );
+    assert_eq!(pair.left().kind(), DeviceKind::JoyCon2Left);
+    assert_eq!(pair.right().kind(), DeviceKind::JoyCon2Right);
+
+    // Synchronize with both spawned controller actors after `conn.notifications().await`.
+    let _ = pair.left().export_profile(false).await.unwrap();
+    let _ = pair.right().export_profile(false).await.unwrap();
+
+    assert_eq!(
+        left_transport
+            .push_notification(INPUT_JOYCON2_L, &jc2l_packet(2, 0x20, [0x00, 0x08, 0x80])),
+        1
+    );
+    assert_eq!(
+        right_transport
+            .push_notification(INPUT_JOYCON2_R, &jc2r_packet(2, 0x02, [0x00, 0x08, 0x80])),
+        1
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while pair.snapshot().input.buttons != (Buttons::ZL | Buttons::A) {
+            if events.recv().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for merged buttons after scan_and_connect");
+
+    assert_eq!(pair.snapshot().input.buttons, Buttons::ZL | Buttons::A);
+    pair.sleep_and_disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn paired_joycon2_scan_and_connect_cleans_up_first_half_on_second_timeout() {
+    let idle_l = jc2l_packet(1, 0x00, [0x00, 0x08, 0x80]);
+    let left_transport = ReplayTransport::from_records(
+        "jc2l-only",
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Left,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_L,
+            &idle_l,
+            None,
+        )],
+    )
+    .with_discover_delay(Duration::from_millis(10))
+    .with_keep_open(true);
+
+    let multi = MultiReplayTransport::new([left_transport]);
+    let manager = Joy2Manager::with_transport(multi).with_min_connect_cooldown(Duration::ZERO);
+
+    let err = match PairedJoyCon2::scan_and_connect(
+        &manager,
+        Duration::from_millis(120),
+        ControllerConfig::default(),
+        PairedConfig::default(),
+    )
+    .await
+    {
+        Ok(_) => panic!("expected DeviceNotFound when opposite Joy-Con is missing"),
+        Err(e) => e,
+    };
+
+    assert!(matches!(err, libjoy2::Joy2Error::DeviceNotFound(_)));
+}
+
+#[tokio::test]
+async fn controller_bond_to_host_executes_4_step_0x15_sequence_and_parses_controller_mac() {
+    let host_addr = BtAddress::parse("48:F1:EB:85:11:5F").unwrap();
+    let ctrl_addr = BtAddress::parse("11:22:33:44:55:66").unwrap();
+    let idle_l = jc2l_packet(1, 0x00, [0x00, 0x08, 0x80]);
+
+    let transport = ReplayTransport::from_records(
+        "jc2l-bond",
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Left,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_L,
+            &idle_l,
+            None,
+        )],
+    )
+    .with_keep_open(true)
+    .with_bond_responder(ctrl_addr);
+
+    let manager = Joy2Manager::with_transport(transport.clone());
+    let (_, controller, _) = manager
+        .connect_first(
+            ScanFilter::default(),
+            Duration::from_secs(1),
+            ControllerConfig::default().with_command_write_pacing(Duration::ZERO),
+        )
+        .await
+        .unwrap();
+
+    // All-zero host address must be rejected before issuing flash writes.
+    assert!(controller.bond_to_host(BtAddress::ZERO).await.is_err());
+
+    let key1 = [0x12u8; 16];
+    let key2 = [0x34u8; 16];
+    let res = controller
+        .bond_to_host_with_keys(host_addr, key1, key2)
+        .await
+        .unwrap();
+    assert_eq!(res.host_address, host_addr);
+    assert_eq!(res.controller_address, Some(ctrl_addr));
+
+    let bond_writes: Vec<Vec<u8>> = transport
+        .recorded_writes()
+        .into_iter()
+        .filter(|w| w.characteristic == COMMAND_WRITE && w.data.first() == Some(&0x15))
+        .map(|w| w.data)
+        .collect();
+    assert_eq!(bond_writes.len(), 4);
+    assert_eq!(
+        bond_writes[0],
+        libjoy2::build_bond_exchange_addresses(host_addr)
+    );
+    assert_eq!(bond_writes[1], libjoy2::build_bond_exchange_keys(key1));
+    assert_eq!(bond_writes[2], libjoy2::build_bond_confirm_ltk(key2));
+    assert_eq!(bond_writes[3], libjoy2::build_bond_finalise());
+
+    controller.sleep_and_disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn paired_joycon2_bond_to_host_bonds_both_halves_and_parses_wake_advertisement() {
+    let host_addr = BtAddress::parse("48:F1:EB:85:11:5F").unwrap();
+    let ctrl_l_addr = BtAddress::parse("AA:BB:CC:DD:EE:01").unwrap();
+    let ctrl_r_addr = BtAddress::parse("AA:BB:CC:DD:EE:02").unwrap();
+
+    let sync_l = decode_hex("0100037e0567200001000000000000000f00000000000000");
+    let wake_r = decode_hex("0100037e0566200001005f1185ebf1480f00000000000000");
+
+    let left_transport = ReplayTransport::from_records(
+        "jc2l-pair-bond",
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Left,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_L,
+            &jc2l_packet(1, 0x00, [0x00, 0x08, 0x80]),
+            None,
+        )],
+    )
+    .with_advertisement(AdvertisementInfo {
+        local_name: Some("Joy-Con 2 (L)".into()),
+        rssi: Some(-40),
+        manufacturer_data: vec![(NINTENDO_BLE_COMPANY_ID, sync_l)],
+        service_uuids: vec![PRIMARY_SERVICE],
+    })
+    .with_keep_open(true)
+    .with_bond_responder(ctrl_l_addr);
+
+    let right_transport = ReplayTransport::from_records(
+        "jc2r-pair-bond",
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Right,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_R,
+            &jc2r_packet(1, 0x00, [0x00, 0x08, 0x80]),
+            None,
+        )],
+    )
+    .with_advertisement(AdvertisementInfo {
+        local_name: Some("Joy-Con 2 (R)".into()),
+        rssi: Some(-41),
+        manufacturer_data: vec![(NINTENDO_BLE_COMPANY_ID, wake_r)],
+        service_uuids: vec![PRIMARY_SERVICE],
+    })
+    .with_keep_open(true)
+    .with_bond_responder(ctrl_r_addr);
+
+    let multi = MultiReplayTransport::new([left_transport, right_transport]);
+    let manager = Joy2Manager::with_transport(multi).with_min_connect_cooldown(Duration::ZERO);
+
+    let discovered = manager.scan(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(discovered.len(), 2);
+    let dev_l = discovered
+        .iter()
+        .find(|d| d.kind == DeviceKind::JoyCon2Left)
+        .unwrap();
+    let dev_r = discovered
+        .iter()
+        .find(|d| d.kind == DeviceKind::JoyCon2Right)
+        .unwrap();
+    assert_eq!(dev_l.advertisement_mode(), AdvertisementMode::Pairing);
+    assert_eq!(
+        dev_r.advertisement_mode(),
+        AdvertisementMode::Reconnect {
+            target_host: host_addr,
+            wake_console: false,
+        }
+    );
+
+    let (pair, _) = PairedJoyCon2::scan_and_connect(
+        &manager,
+        Duration::from_secs(1),
+        ControllerConfig::default().with_command_write_pacing(Duration::ZERO),
+        PairedConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let (res_l, res_r) = pair.bond_to_host(host_addr).await.unwrap();
+    assert_eq!(res_l.host_address, host_addr);
+    assert_eq!(res_l.controller_address, Some(ctrl_l_addr));
+    assert_eq!(res_r.host_address, host_addr);
+    assert_eq!(res_r.controller_address, Some(ctrl_r_addr));
+
+    pair.sleep_and_disconnect().await.unwrap();
 }
