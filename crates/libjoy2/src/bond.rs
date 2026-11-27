@@ -71,7 +71,29 @@ pub fn detect_local_bluetooth_address() -> Result<BtAddress, Joy2Error> {
         ))
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        for script in [
+            "Get-NetAdapter | Where-Object { $_.InterfaceDescription -match 'Bluetooth' } | Select-Object -ExpandProperty MacAddress",
+            "Get-CimInstance -ClassName Win32_NetworkAdapter | Where-Object { $_.Description -match 'Bluetooth' -and $_.MACAddress } | Select-Object -ExpandProperty MACAddress",
+        ] {
+            if let Ok(output) = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .output()
+                && output.status.success()
+            {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(addr) = parse_windows_mac_lines(&stdout) {
+                    return Ok(addr);
+                }
+            }
+        }
+        Err(Joy2Error::Transport(
+            "could not detect local Bluetooth address via PowerShell Get-NetAdapter or Win32_NetworkAdapter; pass an explicit BtAddress (--host-mac)".into(),
+        ))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Err(Joy2Error::Transport(
             "automatic local Bluetooth address detection is unsupported on this OS; pass an explicit BtAddress (--host-mac)".into(),
@@ -113,6 +135,19 @@ pub(crate) fn parse_linux_bluetoothctl_show(text: &str) -> Option<BtAddress> {
         if let Some(rest) = trimmed.strip_prefix("Controller ")
             && let Some(token) = rest.split_whitespace().next()
             && let Ok(addr) = BtAddress::parse(token)
+            && !addr.is_zero()
+        {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn parse_windows_mac_lines(text: &str) -> Option<BtAddress> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Ok(addr) = BtAddress::parse(trimmed)
             && !addr.is_zero()
         {
             return Some(addr);
@@ -207,6 +242,23 @@ Controller 22:33:44:55:66:77 (public)
             parse_linux_bluetoothctl_show(sample),
             Some(BtAddress::parse("22:33:44:55:66:77").unwrap())
         );
+    }
+
+    #[test]
+    fn parses_windows_powershell_bluetooth_mac_lines() {
+        let hyphenated = "\r\n00-00-00-00-00-00\r\n33-44-55-66-77-88\r\n";
+        assert_eq!(
+            parse_windows_mac_lines(hyphenated),
+            Some(BtAddress::parse("33:44:55:66:77:88").unwrap())
+        );
+
+        let colon = "\n44:55:66:77:88:99\n";
+        assert_eq!(
+            parse_windows_mac_lines(colon),
+            Some(BtAddress::parse("44:55:66:77:88:99").unwrap())
+        );
+
+        assert_eq!(parse_windows_mac_lines("\n00:00:00:00:00:00\n   \n"), None);
     }
 
     #[test]

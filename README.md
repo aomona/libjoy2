@@ -142,14 +142,14 @@ cargo run -p joy2-cli -- nfc --parse-dump path/to/tag.bin
 > macOS / Windows のシステム設定から先にペアリングすると、Switch 2 コントローラーの独自 GATT サービス通信が不安定または接続不可になります。初回は **コントローラーのシンクロボタンを長押しして LED が点滅している状態** で `joy2-cli` / `libjoy2` から直接スキャン・接続してください。
 >
 > **次回から SYNC 長押し不要にするには（ホストボンディング / ボタン押下再接続）:**
-> `cargo run -p joy2-cli -- bond`（ペア L+R は `--pair`）を初回だけ実行すると、コントローラーにこの PC の Bluetooth アドレスが登録され、以降は **A ボタンなど任意のボタンを押すだけ** で再接続待機に入りそのまま繋がります（Switch 2 本体に繋ぎ直した場合は上書きされるため、戻す際に再度 `bond` が必要です）。
+> `cargo run -p joy2-cli -- bond`（ペア L+R は `--pair`）を初回だけ実行すると、コントローラーにこの PC の Bluetooth アドレスが登録され（macOS / Linux / Windows でローカル Bluetooth MAC を自動検出し、`--host-mac` での手動上書きも可）、以降は **A ボタンなど任意のボタンを押すだけ** で再接続待機に入りそのまま繋がります（Switch 2 本体に繋ぎ直した場合は上書きされるため、戻す際に再度 `bond` が必要です）。
 
 - **macOS**:
   - 初回実行時に「システム設定 ＞ プライバシーとセキュリティ ＞ Bluetooth」で使用中のターミナルまたは IDE を許可する必要があります。
   - GUI アプリ (.app バンドル) に組み込む場合は `Info.plist` に `NSBluetoothAlwaysUsageDescription` が必須です。
   - CoreBluetooth の仕様上、最短 BLE 接続間隔に制限（実測約 30ms 前後）がある場合があります。
 - **Windows 10 / 11**:
-  - WinRT BLE バックエンドを使用します。Bluetooth が有効で、コントローラーが未ペアリングのシンクロ状態であることを確認してください。
+  - WinRT BLE バックエンドを使用します。Bluetooth が有効で、コントローラーが未ペアリングのシンクロ状態であることを確認してください（`joy2-cli bond` / `detect_local_bluetooth_address()` は PowerShell 経由でローカルアダプタの MAC を自動取得します）。
 - **Linux**:
   - ビルド時に BlueZ D-Bus 開発ヘッダ（Debian / Ubuntu 系では `libdbus-1-dev` と `pkg-config`）が必要です。
   - BlueZ の権限設定および他デーモンとの干渉に注意してください。
