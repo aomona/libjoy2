@@ -8,7 +8,7 @@ use libjoy2::{
     Button, Buttons, ChordMode, ChordRule, ConnectionState, ControllerConfig, ControllerEvent,
     ControllerHub, DeviceId, DeviceKind, Direction8, HapticPattern, HapticPreset, HubEvent,
     InputEvent, Joy2Manager, PairConnectionState, PairSide, PairedConfig, PairedEvent,
-    PairedJoyCon2, ScanFilter, StickCalibration, StickSide,
+    PairedJoyCon2, PlayerLedMask, ScanFilter, StickCalibration, StickSide,
 };
 use std::collections::HashSet;
 use std::time::Duration;
@@ -710,4 +710,106 @@ async fn paired_joycon2_bond_to_host_bonds_both_halves_and_parses_wake_advertise
     assert_eq!(res_r.controller_address, Some(ctrl_r_addr));
 
     pair.sleep_and_disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_for_wake_reconnects_after_button_wake_and_applies_keepalive_leds() {
+    let idle_l = jc2l_packet(1, 0x00, [0x00, 0x08, 0x80]);
+    let transport = ReplayTransport::from_records(
+        "jc2l-wake",
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Left,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_L,
+            &idle_l,
+            None,
+        )],
+    )
+    .with_keep_open(true);
+
+    let manager =
+        Joy2Manager::with_transport(transport.clone()).with_min_connect_cooldown(Duration::ZERO);
+
+    let mut cfg = ControllerConfig::default()
+        .with_wait_for_wake_reconnect()
+        .with_keepalive(PlayerLedMask::LED_1, Duration::from_secs(1))
+        .with_command_write_pacing(Duration::ZERO);
+    cfg.reconnect.initial_delay = Duration::from_millis(30);
+    cfg.reconnect.max_delay = Duration::from_millis(60);
+    cfg.reconnect.min_cooldown = Duration::from_millis(30);
+    cfg.reconnect.scan_window = Duration::from_millis(150);
+
+    let (_, controller, mut events) = manager
+        .connect_first(ScanFilter::default(), Duration::from_secs(1), cfg)
+        .await
+        .unwrap();
+
+    // Sync actor startup and initial LED write.
+    let _ = controller.export_profile(false).await.unwrap();
+    let initial_leds = transport
+        .recorded_writes()
+        .iter()
+        .filter(|w| w.characteristic == COMMAND_WRITE && w.data.first() == Some(&0x09))
+        .count();
+    assert_eq!(initial_leds, 1);
+
+    // Controller goes to sleep and link drops: stays offline while not advertising.
+    transport.set_advertising(false);
+    transport.drop_live_connections();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Ok(ControllerEvent::ConnectionStateChanged {
+                    to: ConnectionState::Reconnecting | ConnectionState::CooldownWait,
+                    ..
+                }) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for reconnect loop");
+
+    // User presses a button: controller advertises again and auto-reconnects + restores LEDs.
+    transport.set_advertising(true);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match events.recv().await {
+                Ok(ControllerEvent::ConnectionStateChanged {
+                    to: ConnectionState::Connected,
+                    ..
+                }) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for wake reconnection");
+
+    let leds_after_reconnect = transport
+        .recorded_writes()
+        .iter()
+        .filter(|w| w.characteristic == COMMAND_WRITE && w.data.first() == Some(&0x09))
+        .count();
+    assert!(
+        leds_after_reconnect >= 2,
+        "expected keepalive/initial LED to be re-sent on reconnect"
+    );
+
+    // Clean disconnect cancels unbounded wake wait immediately.
+    transport.set_advertising(false);
+    transport.drop_live_connections();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let started = tokio::time::Instant::now();
+    controller.disconnect().await.unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(
+        controller.snapshot().connection_state,
+        ConnectionState::Disconnected
+    );
 }

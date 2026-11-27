@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use bitflags::bitflags;
 use core::fmt;
 use futures::Stream;
-use joy2_protocol::{AdvertisementInfo, AdvertisementMode, DeviceKind, parse_advertisement_mode};
+use joy2_protocol::{
+    AdvertisementInfo, AdvertisementMode, BtAddress, DeviceKind, parse_advertisement_mode,
+};
 use std::pin::Pin;
 use std::time::Duration;
 use uuid::Uuid;
@@ -65,10 +67,41 @@ pub struct ScanFilter {
     pub include_all_ble: bool,
     /// Optional explicit allowlist of controller kinds to return.
     pub target_kinds: Option<Vec<DeviceKind>>,
+    /// When set, ignores button-wake / Home-wake reconnect advertisements targeting a *different*
+    /// host Bluetooth address (such as a nearby Switch 2 console), while still accepting SYNC
+    /// pairing broadcasts and advertisements targeting this host.
+    pub allowed_host: Option<BtAddress>,
 }
 
 impl ScanFilter {
-    /// Returns `true` if `device` satisfies this scan filter.
+    /// Creates a default Switch 2 controller scan filter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets whether non-Nintendo BLE peripherals are included.
+    #[must_use]
+    pub const fn with_include_all_ble(mut self, include: bool) -> Self {
+        self.include_all_ble = include;
+        self
+    }
+
+    /// Restricts results to the supplied controller kinds.
+    #[must_use]
+    pub fn with_target_kinds(mut self, kinds: Vec<DeviceKind>) -> Self {
+        self.target_kinds = Some(kinds);
+        self
+    }
+
+    /// Ignores reconnect/wake advertisements targeting a host other than `host`.
+    #[must_use]
+    pub const fn with_allowed_host(mut self, host: BtAddress) -> Self {
+        self.allowed_host = Some(host);
+        self
+    }
+
+    /// Returns `Some(DeviceKind)` if `kind` satisfies kind/all-BLE filters.
     #[must_use]
     pub fn matches(&self, kind: Option<DeviceKind>) -> Option<DeviceKind> {
         let resolved = if self.include_all_ble {
@@ -83,6 +116,99 @@ impl ScanFilter {
             return None;
         }
         Some(resolved)
+    }
+
+    /// Returns `Some(DeviceKind)` if both `kind` and `adv` (including [`ScanFilter::allowed_host`])
+    /// match this scan filter.
+    #[must_use]
+    pub fn matches_advertisement(
+        &self,
+        adv: &AdvertisementInfo,
+        kind: Option<DeviceKind>,
+    ) -> Option<DeviceKind> {
+        let resolved = self.matches(kind)?;
+        if let Some(allowed) = self.allowed_host
+            && !self.include_all_ble
+            && let AdvertisementMode::Reconnect { target_host, .. } = parse_advertisement_mode(adv)
+            && target_host != allowed
+        {
+            return None;
+        }
+        Some(resolved)
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    use joy2_protocol::NINTENDO_BLE_COMPANY_ID;
+
+    #[test]
+    fn host_filter_allows_sync_and_matching_host_and_rejects_other_host() {
+        let our_host = BtAddress::parse("11:22:33:44:55:66").unwrap();
+        let other_host = BtAddress::parse("48:F1:EB:85:11:5F").unwrap();
+        let filter = ScanFilter::new().with_allowed_host(our_host);
+
+        let sync_adv = AdvertisementInfo {
+            manufacturer_data: vec![(
+                NINTENDO_BLE_COMPANY_ID,
+                vec![
+                    0x01, 0x00, 0x03, 0x7E, 0x05, 0x67, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00,
+                ],
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            filter.matches_advertisement(&sync_adv, Some(DeviceKind::JoyCon2Left)),
+            Some(DeviceKind::JoyCon2Left)
+        );
+
+        let our_le = our_host.to_le_bytes();
+        let wake_us = AdvertisementInfo {
+            manufacturer_data: vec![(
+                NINTENDO_BLE_COMPANY_ID,
+                vec![
+                    0x01, 0x00, 0x03, 0x7E, 0x05, 0x67, 0x20, 0x00, 0x01, 0x00, our_le[0],
+                    our_le[1], our_le[2], our_le[3], our_le[4], our_le[5],
+                ],
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            filter.matches_advertisement(&wake_us, Some(DeviceKind::JoyCon2Left)),
+            Some(DeviceKind::JoyCon2Left)
+        );
+
+        let other_le = other_host.to_le_bytes();
+        let wake_other = AdvertisementInfo {
+            manufacturer_data: vec![(
+                NINTENDO_BLE_COMPANY_ID,
+                vec![
+                    0x01,
+                    0x00,
+                    0x03,
+                    0x7E,
+                    0x05,
+                    0x67,
+                    0x20,
+                    0x00,
+                    0x01,
+                    0x81,
+                    other_le[0],
+                    other_le[1],
+                    other_le[2],
+                    other_le[3],
+                    other_le[4],
+                    other_le[5],
+                ],
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            filter.matches_advertisement(&wake_other, Some(DeviceKind::JoyCon2Left)),
+            None
+        );
     }
 }
 

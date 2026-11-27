@@ -225,6 +225,10 @@ pub enum ConnectionState {
     Reconnecting,
 }
 
+const fn default_reconnect_scan_window() -> Duration {
+    Duration::from_secs(10)
+}
+
 /// Exponential backoff reconnection policy designed around Switch 2 BLE cooldowns.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -235,6 +239,14 @@ pub struct ReconnectPolicy {
     pub multiplier: f64,
     pub max_attempts: Option<u32>,
     pub min_cooldown: Duration,
+    /// When `true`, scans for an advertisement from this peripheral before calling `connect()`,
+    /// letting sleeping bonded controllers wake on any button press rather than failing direct connects.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub scan_before_connect: bool,
+    /// Maximum BLE scan window per wake-wait reconnect cycle when [`ReconnectPolicy::scan_before_connect`]
+    /// is enabled (default `10 s`).
+    #[cfg_attr(feature = "serde", serde(default = "default_reconnect_scan_window"))]
+    pub scan_window: Duration,
 }
 
 impl Default for ReconnectPolicy {
@@ -246,6 +258,8 @@ impl Default for ReconnectPolicy {
             multiplier: 2.0,
             max_attempts: Some(5),
             min_cooldown: Duration::from_secs(1),
+            scan_before_connect: false,
+            scan_window: default_reconnect_scan_window(),
         }
     }
 }
@@ -257,6 +271,22 @@ impl ReconnectPolicy {
         Self {
             enabled: true,
             ..Self::default()
+        }
+    }
+
+    /// Returns an unbounded wake-on-button reconnection policy that waits for BLE advertisements
+    /// after standby/disconnect and immediately reconnects when a bonded controller wakes up.
+    #[must_use]
+    pub fn wait_for_wake() -> Self {
+        Self {
+            enabled: true,
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(5),
+            multiplier: 1.5,
+            max_attempts: None,
+            min_cooldown: Duration::from_secs(1),
+            scan_before_connect: true,
+            scan_window: default_reconnect_scan_window(),
         }
     }
 
@@ -288,6 +318,9 @@ pub struct ControllerConfig {
     pub feature_activation_delay: Duration,
     /// Safety bounds enforced on scheduled [`HapticPattern`] sequences.
     pub haptic_safety: HapticSafetyConfig,
+    /// Optional initial [`PlayerLedPattern`] applied automatically right after connecting.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub initial_led_pattern: Option<PlayerLedPattern>,
     /// Optional periodic refresh interval for non-blinking active player LEDs (minimum `1 s`).
     pub keepalive_led_interval: Option<Duration>,
     /// Minimum spacing enforced between consecutive `WriteWithoutResponse` frames on
@@ -307,6 +340,7 @@ impl Default for ControllerConfig {
             feature_mask: None,
             feature_activation_delay: Duration::from_millis(500),
             haptic_safety: HapticSafetyConfig::default(),
+            initial_led_pattern: None,
             keepalive_led_interval: None,
             command_write_pacing: default_command_write_pacing(),
         }
@@ -434,6 +468,13 @@ impl ControllerConfig {
         self
     }
 
+    /// Configures unbounded wake-on-button reconnection after controller standby or link loss.
+    #[must_use]
+    pub fn with_wait_for_wake_reconnect(mut self) -> Self {
+        self.reconnect = ReconnectPolicy::wait_for_wake();
+        self
+    }
+
     #[must_use]
     pub fn with_emit_raw_reports(mut self, emit: bool) -> Self {
         self.emit_raw_reports = emit;
@@ -446,9 +487,25 @@ impl ControllerConfig {
         self
     }
 
+    /// Sets an initial [`PlayerLedPattern`] applied immediately upon connection (and re-applied on reconnect).
+    #[must_use]
+    pub fn with_initial_led_pattern(mut self, pattern: Option<PlayerLedPattern>) -> Self {
+        self.initial_led_pattern = pattern;
+        self
+    }
+
     #[must_use]
     pub fn with_keepalive_led_interval(mut self, interval: Option<Duration>) -> Self {
         self.keepalive_led_interval = interval;
+        self
+    }
+
+    /// Enables a solid initial player LED mask together with periodic keepalive refreshes so
+    /// idle controllers stay awake during long desktop sessions.
+    #[must_use]
+    pub fn with_keepalive(mut self, led_mask: PlayerLedMask, interval: Duration) -> Self {
+        self.initial_led_pattern = Some(PlayerLedPattern::Solid(led_mask));
+        self.keepalive_led_interval = Some(interval);
         self
     }
 
@@ -1266,6 +1323,23 @@ async fn run_controller_actor(
         }
     };
 
+    if kind.capabilities().player_led_count > 0
+        && let Some(pat) = config.initial_led_pattern
+    {
+        led_pattern = Some(pat);
+        led_blink_on = true;
+        let frame = build_set_player_leds(led_mask_for(pat, true));
+        let _ = write_command_paced(
+            conn.as_mut(),
+            &mut last_cmd_write_at,
+            config.command_write_pacing,
+            &frame,
+        )
+        .await;
+        next_led_at = next_led_interval(led_pattern, config.keepalive_led_interval)
+            .map(|d| Instant::now() + d);
+    }
+
     'session: loop {
         let mut disconnect_reply: Option<oneshot::Sender<Result<(), Joy2Error>>> = None;
         let mut manual_stop = false;
@@ -1443,22 +1517,28 @@ async fn run_controller_actor(
                     }
                 } => {
                     if let Some(pat) = led_pattern {
-                        if matches!(pat, PlayerLedPattern::Blink { .. }) {
-                            led_blink_on = !led_blink_on;
+                        let interval = next_led_interval(led_pattern, config.keepalive_led_interval);
+                        let skip_keepalive_write = !matches!(pat, PlayerLedPattern::Blink { .. })
+                            && interval.is_some_and(|d| {
+                                last_cmd_write_at.is_some_and(|t| t.elapsed() < d / 2)
+                            });
+                        if !skip_keepalive_write {
+                            if matches!(pat, PlayerLedPattern::Blink { .. }) {
+                                led_blink_on = !led_blink_on;
+                            }
+                            let frame = build_set_player_leds(led_mask_for(pat, led_blink_on));
+                            if let Err(err) = write_command_paced(
+                                conn.as_mut(),
+                                &mut last_cmd_write_at,
+                                config.command_write_pacing,
+                                &frame,
+                            )
+                            .await
+                            {
+                                warn!(id = %id, "scheduled LED pattern write failed: {err}");
+                            }
                         }
-                        let frame = build_set_player_leds(led_mask_for(pat, led_blink_on));
-                        if let Err(err) = write_command_paced(
-                            conn.as_mut(),
-                            &mut last_cmd_write_at,
-                            config.command_write_pacing,
-                            &frame,
-                        )
-                        .await
-                        {
-                            warn!(id = %id, "scheduled LED pattern write failed: {err}");
-                        }
-                        next_led_at = next_led_interval(led_pattern, config.keepalive_led_interval)
-                            .map(|d| Instant::now() + d);
+                        next_led_at = interval.map(|d| Instant::now() + d);
                     } else {
                         next_led_at = None;
                     }
@@ -1713,51 +1793,20 @@ async fn run_controller_actor(
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
                 maybe_cmd = cmd_rx.recv() => {
-                    match maybe_cmd {
-                        None | Some(ActorCommand::Disconnect { .. }) => {
-                            if let Some(ActorCommand::Disconnect { reply, .. }) = maybe_cmd {
-                                let _ = reply.send(Ok(()));
-                            }
-                            transition_state(&mut conn_state, ConnectionState::Disconnected, &event_tx);
-                            publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
-                            break 'session;
-                        }
-                        Some(ActorCommand::Write { reply, .. })
-                        | Some(ActorCommand::SetFeatureMask { reply, .. })
-                        | Some(ActorCommand::PlayHapticPattern { reply, .. })
-                        | Some(ActorCommand::SetPlayerLedPattern { reply, .. }) => {
-                            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
-                        }
-                        Some(ActorCommand::ReadSpiFlash { reply, .. }) => {
-                            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
-                        }
-                        Some(ActorCommand::SendVendorCommand { reply, .. }) => {
-                            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
-                        }
-                        #[cfg(feature = "experimental-audio")]
-                        Some(ActorCommand::EnableHeadsetAudio { reply }) => {
-                            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
-                        }
-                        Some(ActorCommand::StopHaptics) => {
-                            haptic_queue.clear();
-                            next_haptic_at = None;
-                        }
-                        Some(ActorCommand::SetStickCalibration { side, calibration }) => {
-                            pipeline.set_stick_calibration(side, calibration);
-                        }
-                        Some(ActorCommand::RecenterImu) => {
-                            pipeline.recenter_imu();
-                            publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
-                        }
-                        Some(ActorCommand::ExportProfile { reply }) => {
-                            let _ = reply.send(build_exported_profile(
-                                &id,
-                                kind,
-                                &pipeline,
-                                &config,
-                                active_feature_mask,
-                            ));
-                        }
+                    if handle_reconnect_cmd(
+                        maybe_cmd,
+                        &id,
+                        kind,
+                        &config,
+                        active_feature_mask,
+                        &mut pipeline,
+                        &mut haptic_queue,
+                        &mut next_haptic_at,
+                        &mut conn_state,
+                        &snapshot_tx,
+                        &event_tx,
+                    ) {
+                        break 'session;
                     }
                 }
             }
@@ -1765,7 +1814,37 @@ async fn run_controller_actor(
             transition_state(&mut conn_state, ConnectionState::Reconnecting, &event_tx);
             publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
 
-            match connector().await {
+            let connect_res = {
+                let connect_fut = connector();
+                tokio::pin!(connect_fut);
+                loop {
+                    tokio::select! {
+                        res = &mut connect_fut => break Some(res),
+                        maybe_cmd = cmd_rx.recv() => {
+                            if handle_reconnect_cmd(
+                                maybe_cmd,
+                                &id,
+                                kind,
+                                &config,
+                                active_feature_mask,
+                                &mut pipeline,
+                                &mut haptic_queue,
+                                &mut next_haptic_at,
+                                &mut conn_state,
+                                &snapshot_tx,
+                                &event_tx,
+                            ) {
+                                break None;
+                            }
+                        }
+                    }
+                }
+            };
+            let Some(connect_res) = connect_res else {
+                break 'session;
+            };
+
+            match connect_res {
                 Ok(mut new_conn) => {
                     let init_res = async {
                         let profile = new_conn.discover_gatt().await?;
@@ -1856,6 +1935,76 @@ async fn run_controller_actor(
                 }
             }
             attempt += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_reconnect_cmd(
+    maybe_cmd: Option<ActorCommand>,
+    id: &DeviceId,
+    kind: DeviceKind,
+    config: &ControllerConfig,
+    active_feature_mask: Option<FeatureMask>,
+    pipeline: &mut InputPipeline,
+    haptic_queue: &mut VecDeque<(HapticPreset, Duration)>,
+    next_haptic_at: &mut Option<Instant>,
+    conn_state: &mut ConnectionState,
+    snapshot_tx: &watch::Sender<ControllerSnapshot>,
+    event_tx: &broadcast::Sender<ControllerEvent>,
+) -> bool {
+    match maybe_cmd {
+        None | Some(ActorCommand::Disconnect { .. }) => {
+            if let Some(ActorCommand::Disconnect { reply, .. }) = maybe_cmd {
+                let _ = reply.send(Ok(()));
+            }
+            transition_state(conn_state, ConnectionState::Disconnected, event_tx);
+            publish_snapshot(kind, *conn_state, pipeline, snapshot_tx);
+            true
+        }
+        Some(ActorCommand::Write { reply, .. })
+        | Some(ActorCommand::SetFeatureMask { reply, .. })
+        | Some(ActorCommand::PlayHapticPattern { reply, .. })
+        | Some(ActorCommand::SetPlayerLedPattern { reply, .. }) => {
+            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
+            false
+        }
+        Some(ActorCommand::ReadSpiFlash { reply, .. }) => {
+            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
+            false
+        }
+        Some(ActorCommand::SendVendorCommand { reply, .. }) => {
+            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
+            false
+        }
+        #[cfg(feature = "experimental-audio")]
+        Some(ActorCommand::EnableHeadsetAudio { reply }) => {
+            let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
+            false
+        }
+        Some(ActorCommand::StopHaptics) => {
+            haptic_queue.clear();
+            *next_haptic_at = None;
+            false
+        }
+        Some(ActorCommand::SetStickCalibration { side, calibration }) => {
+            pipeline.set_stick_calibration(side, calibration);
+            false
+        }
+        Some(ActorCommand::RecenterImu) => {
+            pipeline.recenter_imu();
+            publish_snapshot(kind, *conn_state, pipeline, snapshot_tx);
+            false
+        }
+        Some(ActorCommand::ExportProfile { reply }) => {
+            let _ = reply.send(build_exported_profile(
+                id,
+                kind,
+                pipeline,
+                config,
+                active_feature_mask,
+            ));
+            false
         }
     }
 }

@@ -90,7 +90,7 @@ async fn inspect_peripheral(
     let classified = classify_advertisement(&adv);
     trace!(id = %id_str, ?classified, name = ?adv.local_name, "scanned BLE peripheral");
 
-    Ok(filter.matches(classified).map(|kind| {
+    Ok(filter.matches_advertisement(&adv, classified).map(|kind| {
         (
             id_str.clone(),
             DiscoveredDevice {

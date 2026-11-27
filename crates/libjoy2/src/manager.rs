@@ -315,6 +315,8 @@ impl<T: Transport> Joy2Manager<T> {
             let scanner_arc = Arc::clone(&self.scanner);
             let transport_arc = Arc::clone(&self.transport);
             let target_id = id.clone();
+            let scan_before_connect = config.reconnect.scan_before_connect;
+            let scan_window = config.reconnect.scan_window;
             let f: ReconnectFn = Arc::new(move || {
                 let scanner_arc = Arc::clone(&scanner_arc);
                 let transport_arc = Arc::clone(&transport_arc);
@@ -324,7 +326,25 @@ impl<T: Transport> Joy2Manager<T> {
                     if guard.is_none() {
                         *guard = Some(transport_arc.scanner().await?);
                     }
-                    let scanner = guard.as_ref().expect("scanner initialized");
+                    let scanner = guard.as_mut().expect("scanner initialized");
+                    if scan_before_connect {
+                        let filter = ScanFilter::new().with_include_all_ble(true);
+                        let mut stream = scanner.discover_stream(filter, scan_window).await?;
+                        let mut seen = false;
+                        while let Some(dev) = stream.next().await {
+                            if dev.id == target_id {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        drop(stream);
+                        let _ = scanner.stop_scan().await;
+                        if !seen {
+                            return Err(Joy2Error::Timeout(format!(
+                                "wake scan timed out waiting for {target_id}"
+                            )));
+                        }
+                    }
                     scanner.connect(&target_id).await
                 })
             });

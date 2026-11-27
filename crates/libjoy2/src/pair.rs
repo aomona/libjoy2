@@ -318,8 +318,16 @@ impl PairedJoyCon2 {
         half_config: ControllerConfig,
         pair_config: PairedConfig,
     ) -> Result<(Self, broadcast::Receiver<PairedEvent>), Joy2Error> {
-        Self::scan_and_connect_filtered(manager, None, None, timeout, half_config, pair_config)
-            .await
+        Self::scan_and_connect_with_host_filter(
+            manager,
+            None,
+            None,
+            None,
+            timeout,
+            half_config,
+            pair_config,
+        )
+        .await
     }
 
     /// Scans up to `timeout` (optionally filtering by L/R ID prefixes) and connects each half
@@ -328,6 +336,29 @@ impl PairedJoyCon2 {
         manager: &Joy2Manager<T>,
         left_id_prefix: Option<&str>,
         right_id_prefix: Option<&str>,
+        timeout: Duration,
+        half_config: ControllerConfig,
+        pair_config: PairedConfig,
+    ) -> Result<(Self, broadcast::Receiver<PairedEvent>), Joy2Error> {
+        Self::scan_and_connect_with_host_filter(
+            manager,
+            left_id_prefix,
+            right_id_prefix,
+            None,
+            timeout,
+            half_config,
+            pair_config,
+        )
+        .await
+    }
+
+    /// Scans up to `timeout` (optionally filtering by L/R ID prefixes and `allowed_host`) and
+    /// connects each half immediately upon detection.
+    pub async fn scan_and_connect_with_host_filter<T: Transport>(
+        manager: &Joy2Manager<T>,
+        left_id_prefix: Option<&str>,
+        right_id_prefix: Option<&str>,
+        allowed_host: Option<BtAddress>,
         timeout: Duration,
         half_config: ControllerConfig,
         pair_config: PairedConfig,
@@ -342,6 +373,7 @@ impl PairedJoyCon2 {
             } else {
                 Some(vec![DeviceKind::JoyCon2Left, DeviceKind::JoyCon2Right])
             },
+            allowed_host,
         };
 
         let mut stream = manager.scan_stream(initial_filter, timeout).await?;
@@ -400,6 +432,7 @@ impl PairedJoyCon2 {
                 } else {
                     Some(vec![needed_kind])
                 },
+                allowed_host,
             };
             match manager
                 .scan_first_matching(second_filter, remaining, |d| {

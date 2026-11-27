@@ -66,6 +66,9 @@ enum Commands {
         /// Show all discovered BLE peripherals instead of filtering Switch 2 candidates
         #[arg(long)]
         all: bool,
+        /// Ignore reconnect advertisements targeting a different host Bluetooth MAC
+        #[arg(long)]
+        host_only: bool,
     },
     /// Connect to a controller, dump GATT services/characteristics, and capture input notifications
     Probe {
@@ -120,6 +123,15 @@ enum Commands {
         /// Enable automatic exponential-backoff reconnection if the connection drops
         #[arg(long)]
         auto_reconnect: bool,
+        /// Wait indefinitely after disconnect/standby and auto-reconnect when the controller wakes on button press
+        #[arg(long)]
+        wait_wake: bool,
+        /// Enable periodic solid Player LED keepalive refreshes (interval in seconds, e.g. 5)
+        #[arg(long)]
+        keepalive_secs: Option<u64>,
+        /// Ignore reconnect advertisements targeting a different host Bluetooth MAC (e.g. a Switch 2 console)
+        #[arg(long)]
+        host_only: bool,
         /// Enable both IMU and optical mouse sensors (`FeatureMask::ALL`)
         #[arg(long)]
         sensors: bool,
@@ -234,6 +246,9 @@ enum Commands {
         /// Override host Bluetooth MAC (`AA:BB:CC:DD:EE:FF`) used with --bond
         #[arg(long)]
         host_mac: Option<String>,
+        /// Ignore reconnect advertisements targeting a different host Bluetooth MAC
+        #[arg(long)]
+        host_only: bool,
     },
     /// Probe NFC processor state (Joy-Con 2 (R) / ProCon 2), send raw 0x91 vendor commands, or parse a 540-byte NTAG215 dump
     Nfc {
@@ -332,6 +347,9 @@ struct MonitorOptions {
     show_sticks: bool,
     enable_double_tap: bool,
     auto_reconnect: bool,
+    wait_wake: bool,
+    keepalive_secs: Option<u64>,
+    host_only: bool,
     sensors: bool,
     imu: bool,
     mouse: bool,
@@ -363,6 +381,7 @@ struct PairOptions {
     imu_interval_ms: u64,
     bond: bool,
     host_mac: Option<String>,
+    host_only: bool,
 }
 
 struct MonitorDisplay {
@@ -411,7 +430,11 @@ fn init_tracing() {
 
 async fn run(cli: Cli) -> Result<(), Joy2Error> {
     match cli.command {
-        Commands::Scan { timeout, all } => cmd_scan(timeout, all).await,
+        Commands::Scan {
+            timeout,
+            all,
+            host_only,
+        } => cmd_scan(timeout, all, host_only).await,
         Commands::Probe {
             id,
             scan_timeout,
@@ -445,6 +468,9 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
             show_sticks,
             enable_double_tap,
             auto_reconnect,
+            wait_wake,
+            keepalive_secs,
+            host_only,
             sensors,
             imu,
             mouse,
@@ -467,6 +493,9 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
                 show_sticks,
                 enable_double_tap,
                 auto_reconnect,
+                wait_wake,
+                keepalive_secs,
+                host_only,
                 sensors,
                 imu,
                 mouse,
@@ -510,6 +539,7 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
             imu_interval_ms,
             bond,
             host_mac,
+            host_only,
         } => {
             cmd_pair(PairOptions {
                 left_id,
@@ -526,6 +556,7 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
                 imu_interval_ms,
                 bond,
                 host_mac,
+                host_only,
             })
             .await
         }
@@ -576,10 +607,7 @@ async fn cmd_info(
     save_profile: Option<PathBuf>,
 ) -> Result<(), Joy2Error> {
     let manager = Joy2Manager::new().await?;
-    let filter = ScanFilter {
-        include_all_ble: id.is_some(),
-        target_kinds: None,
-    };
+    let filter = ScanFilter::new().with_include_all_ble(id.is_some());
 
     println!(
         "Scanning for Switch 2 controller (connecting on detection, up to {scan_timeout_secs}s)..."
@@ -657,12 +685,18 @@ async fn cmd_info(
     Ok(())
 }
 
-async fn cmd_scan(timeout_secs: u64, all: bool) -> Result<(), Joy2Error> {
+async fn cmd_scan(timeout_secs: u64, all: bool, host_only: bool) -> Result<(), Joy2Error> {
     let transport = BtleplugTransport::new();
     let mut scanner = transport.scanner().await?;
+    let allowed_host = if host_only && !all {
+        Some(resolve_host_mac(None).await?)
+    } else {
+        None
+    };
     let filter = ScanFilter {
         include_all_ble: all,
         target_kinds: None,
+        allowed_host,
     };
 
     println!(
@@ -728,11 +762,20 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
     } else {
         None
     };
+    let allowed_host = if opts.host_only {
+        Some(match bond_host {
+            Some(addr) => addr,
+            None => resolve_host_mac(opts.host_mac.as_deref()).await?,
+        })
+    } else {
+        None
+    };
 
     let manager = Joy2Manager::new().await?;
     let filter = ScanFilter {
         include_all_ble: opts.id.is_some(),
         target_kinds: None,
+        allowed_host,
     };
 
     println!(
@@ -742,11 +785,20 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
 
     let mut cfg = ControllerConfig::default()
         .with_orientation(opts.orientation)
-        .with_auto_reconnect(opts.auto_reconnect)
         .with_gesture_config(GestureConfig {
             enable_double_tap: opts.enable_double_tap,
             ..GestureConfig::default()
         });
+    if opts.wait_wake {
+        cfg = cfg.with_wait_for_wake_reconnect();
+    } else if opts.auto_reconnect {
+        cfg = cfg.with_auto_reconnect(true);
+    }
+    if let Some(secs) = opts.keepalive_secs {
+        let mask =
+            PlayerLedMask::from_bits_retain(parsed_leds.unwrap_or(PlayerLedMask::LED_1.bits()));
+        cfg = cfg.with_keepalive(mask, Duration::from_secs(secs.max(1)));
+    }
 
     if opts.twist_dial {
         cfg = cfg.with_imu_config(ImuConfig {
@@ -897,7 +949,8 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
                                 to: ConnectionState::Disconnected,
                                 ..
                             }
-                        ) && !opts.auto_reconnect;
+                        ) && !opts.auto_reconnect
+                            && !opts.wait_wake;
                         print_monitor_event(&ev, &mut display);
                         if is_final {
                             break;
@@ -926,6 +979,14 @@ async fn cmd_pair(opts: PairOptions) -> Result<(), Joy2Error> {
         .map_err(Joy2Error::Transport)?;
     let bond_host = if opts.bond {
         Some(resolve_host_mac(opts.host_mac.as_deref()).await?)
+    } else {
+        None
+    };
+    let allowed_host = if opts.host_only {
+        Some(match bond_host {
+            Some(addr) => addr,
+            None => resolve_host_mac(opts.host_mac.as_deref()).await?,
+        })
     } else {
         None
     };
@@ -976,10 +1037,11 @@ async fn cmd_pair(opts: PairOptions) -> Result<(), Joy2Error> {
         "Scanning for Joy-Con 2 (L) & (R) (connecting immediately as each appears, up to {}s)...",
         opts.scan_timeout_secs
     );
-    let (pair, mut events) = PairedJoyCon2::scan_and_connect_filtered(
+    let (pair, mut events) = PairedJoyCon2::scan_and_connect_with_host_filter(
         &manager,
         opts.left_id.as_deref(),
         opts.right_id.as_deref(),
+        allowed_host,
         Duration::from_secs(opts.scan_timeout_secs),
         half_cfg,
         pair_cfg,
@@ -1262,10 +1324,7 @@ async fn connect_single_controller(
     config: ControllerConfig,
 ) -> Result<Option<Controller>, Joy2Error> {
     let manager = Joy2Manager::new().await?;
-    let filter = ScanFilter {
-        include_all_ble: id.is_some(),
-        target_kinds: None,
-    };
+    let filter = ScanFilter::new().with_include_all_ble(id.is_some());
 
     println!(
         "Scanning for Switch 2 controller (connecting on detection, up to {scan_timeout_secs}s)..."
@@ -1686,10 +1745,7 @@ async fn cmd_probe(opts: ProbeOptions) -> Result<(), Joy2Error> {
 
     let transport = BtleplugTransport::new();
     let mut scanner = transport.scanner().await?;
-    let filter = ScanFilter {
-        include_all_ble: opts.id.is_some(),
-        target_kinds: None,
-    };
+    let filter = ScanFilter::new().with_include_all_ble(opts.id.is_some());
 
     println!(
         "Scanning for target device (connecting on detection, up to {}s)...",
@@ -2180,10 +2236,7 @@ async fn cmd_bond(
         paired.sleep_and_disconnect().await?;
     } else {
         println!("Hold SYNC on your Switch 2 controller (scanning up to {scan_timeout_secs}s)...");
-        let filter = ScanFilter {
-            include_all_ble: id.is_some(),
-            target_kinds: None,
-        };
+        let filter = ScanFilter::new().with_include_all_ble(id.is_some());
         let requested = id.clone();
         let (target, controller, _) = manager
             .connect_first_matching(

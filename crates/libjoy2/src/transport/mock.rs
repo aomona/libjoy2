@@ -13,6 +13,7 @@ use joy2_protocol::uuid::{
 };
 use joy2_protocol::{AdvertisementInfo, BtAddress, CaptureDirection, CaptureRecord, DeviceKind};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -26,6 +27,8 @@ pub struct RecordedWrite {
     pub mode: WriteMode,
 }
 
+type LiveTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<NotificationPacket>>>>;
+
 /// Replay transport backed by captured [`CaptureRecord`] traces and optional SPI flash pages.
 #[derive(Debug, Clone)]
 pub struct ReplayTransport {
@@ -35,10 +38,11 @@ pub struct ReplayTransport {
     records: Vec<CaptureRecord>,
     writes: Arc<Mutex<Vec<RecordedWrite>>>,
     spi_pages: Arc<BTreeMap<u32, Vec<u8>>>,
-    live_txs: Arc<Mutex<Vec<mpsc::UnboundedSender<NotificationPacket>>>>,
+    live_txs: Arc<Mutex<Vec<LiveTxSlot>>>,
     keep_open: bool,
     expose_command_response: bool,
     bond_controller_addr: Option<BtAddress>,
+    discoverable: Arc<AtomicBool>,
     discover_delay: Duration,
 }
 
@@ -71,7 +75,22 @@ impl ReplayTransport {
             keep_open: false,
             expose_command_response: false,
             bond_controller_addr: None,
+            discoverable: Arc::new(AtomicBool::new(true)),
             discover_delay: Duration::ZERO,
+        }
+    }
+
+    /// Toggles whether this mock peripheral currently responds to BLE scans (simulates standby vs
+    /// button-wake advertising).
+    pub fn set_advertising(&self, enabled: bool) {
+        self.discoverable.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Drops all active notification senders, simulating an unexpected BLE disconnect.
+    pub fn drop_live_connections(&self) {
+        let mut slots = self.live_txs.lock().expect("live_txs mutex poisoned");
+        for slot in slots.drain(..) {
+            *slot.lock().expect("spi_tx mutex poisoned") = None;
         }
     }
 
@@ -153,16 +172,22 @@ impl ReplayTransport {
 
     /// Injects an incoming notification packet into all currently open mock notification streams.
     pub fn push_notification(&self, characteristic: Uuid, payload: &[u8]) -> usize {
-        let mut txs = self.live_txs.lock().expect("live_txs mutex poisoned");
-        txs.retain(|tx| !tx.is_closed());
+        let mut slots = self.live_txs.lock().expect("live_txs mutex poisoned");
+        slots.retain(|slot| {
+            slot.lock()
+                .expect("spi_tx mutex poisoned")
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed())
+        });
         let mut sent = 0usize;
-        for tx in txs.iter() {
-            if tx
-                .send(NotificationPacket {
-                    characteristic,
-                    payload: payload.to_vec(),
-                })
-                .is_ok()
+        for slot in slots.iter() {
+            if let Some(tx) = slot.lock().expect("spi_tx mutex poisoned").as_ref()
+                && tx
+                    .send(NotificationPacket {
+                        characteristic,
+                        payload: payload.to_vec(),
+                    })
+                    .is_ok()
             {
                 sent += 1;
             }
@@ -171,7 +196,10 @@ impl ReplayTransport {
     }
 
     pub(crate) fn discovered_device(&self, filter: &ScanFilter) -> Option<DiscoveredDevice> {
-        let kind = filter.matches(Some(self.kind))?;
+        if !self.discoverable.load(Ordering::SeqCst) {
+            return None;
+        }
+        let kind = filter.matches_advertisement(&self.advertisement, Some(self.kind))?;
         Some(DiscoveredDevice {
             id: self.device_id.clone(),
             kind,
@@ -189,7 +217,7 @@ impl ReplayTransport {
             keep_open: self.keep_open,
             expose_command_response: self.expose_command_response,
             bond_controller_addr: self.bond_controller_addr,
-            spi_tx: None,
+            spi_tx: Arc::new(Mutex::new(None)),
             connected: true,
         }
     }
@@ -373,12 +401,23 @@ pub struct ReplayConnection {
     subscribed: BTreeSet<Uuid>,
     writes: Arc<Mutex<Vec<RecordedWrite>>>,
     spi_pages: Arc<BTreeMap<u32, Vec<u8>>>,
-    live_txs: Arc<Mutex<Vec<mpsc::UnboundedSender<NotificationPacket>>>>,
+    live_txs: Arc<Mutex<Vec<LiveTxSlot>>>,
     keep_open: bool,
     expose_command_response: bool,
     bond_controller_addr: Option<BtAddress>,
-    spi_tx: Option<mpsc::UnboundedSender<NotificationPacket>>,
+    spi_tx: LiveTxSlot,
     connected: bool,
+}
+
+impl ReplayConnection {
+    fn send_command_response(&self, payload: Vec<u8>) {
+        if let Some(tx) = self.spi_tx.lock().expect("spi_tx mutex poisoned").as_ref() {
+            let _ = tx.send(NotificationPacket {
+                characteristic: COMMAND_RESPONSE,
+                payload,
+            });
+        }
+    }
 }
 
 #[async_trait]
@@ -464,11 +503,11 @@ impl BleConnection for ReplayConnection {
             for pkt in packets {
                 let _ = tx.send(pkt);
             }
+            *self.spi_tx.lock().expect("spi_tx mutex poisoned") = Some(tx);
             self.live_txs
                 .lock()
                 .expect("live_txs mutex poisoned")
-                .push(tx.clone());
-            self.spi_tx = Some(tx);
+                .push(Arc::clone(&self.spi_tx));
             Ok(Box::pin(stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|pkt| (pkt, rx))
             })))
@@ -502,7 +541,7 @@ impl BleConnection for ReplayConnection {
         {
             let req_len = data[8];
             let addr = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
-            if let (Some(tx), Some(page)) = (self.spi_tx.as_ref(), self.spi_pages.get(&addr)) {
+            if let Some(page) = self.spi_pages.get(&addr) {
                 let mut payload = Vec::with_capacity(16 + req_len as usize);
                 payload.extend_from_slice(&[0x02, 0x01, 0x01, 0x04, 0x10, 0x78, 0x00, 0x00]);
                 payload.extend_from_slice(&(req_len as u32).to_le_bytes());
@@ -510,14 +549,11 @@ impl BleConnection for ReplayConnection {
                 for i in 0..req_len as usize {
                     payload.push(page.get(i).copied().unwrap_or(0xFF));
                 }
-                let _ = tx.send(NotificationPacket {
-                    characteristic: COMMAND_RESPONSE,
-                    payload,
-                });
+                self.send_command_response(payload);
             }
         }
 
-        if let (Some(ctrl_addr), Some(tx)) = (self.bond_controller_addr, self.spi_tx.as_ref())
+        if let Some(ctrl_addr) = self.bond_controller_addr
             && char_uuid == COMMAND_WRITE
             && data.len() >= 8
             && data[0] == 0x15
@@ -552,10 +588,7 @@ impl BleConnection for ReplayConnection {
                 _ => false,
             };
             if matched {
-                let _ = tx.send(NotificationPacket {
-                    characteristic: COMMAND_RESPONSE,
-                    payload,
-                });
+                self.send_command_response(payload);
             }
         }
         Ok(())
@@ -563,7 +596,7 @@ impl BleConnection for ReplayConnection {
 
     async fn disconnect(&mut self) -> Result<(), Joy2Error> {
         self.connected = false;
-        self.spi_tx = None;
+        *self.spi_tx.lock().expect("spi_tx mutex poisoned") = None;
         Ok(())
     }
 }
