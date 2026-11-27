@@ -1,4 +1,5 @@
-//! Switch 2 HD Rumble 2 raw dual-band LRA waveform encoder (`` `[コミュニティ知見・要実機検証]` ``).
+//! Switch 2 HD Rumble 2 raw dual-band LRA waveform encoder
+//! (`` `[実機検証済み (Joy-Con 2 L/R 音楽再生確認)]` ``).
 //!
 //! Encodes 40-bit dual-band `(low, high)` LRA frequency and amplitude frames into the 42-byte
 //! BLE output report sent to [`RUMBLE_JOYCON2_L`](crate::uuid::RUMBLE_JOYCON2_L),
@@ -31,9 +32,8 @@ pub const HD_RUMBLE2_OPCODE_ACTIVE: u8 = 0x50;
 /// Upper nibble opcode byte signaling a silent/stop rumble sample block (`0x10 | (seq & 0x0F)`).
 pub const HD_RUMBLE2_OPCODE_STOP: u8 = 0x10;
 
-/// Single sinusoidal band `(freq_hz, amp)` targeting a Switch 2 LRA actuator.
-///
-/// `` `[コミュニティ知見・要実機検証]` ``
+/// Single sinusoidal band `(freq_hz, amp)` targeting a Switch 2 LRA actuator
+/// (`` `[実機検証済み (Joy-Con 2 L/R)]` ``).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HdRumble2Tone {
@@ -55,9 +55,8 @@ impl HdRumble2Tone {
     }
 }
 
-/// Dual-band (`low` + `high`) target waveform for a single LRA actuator.
-///
-/// `` `[コミュニティ知見・要実機検証]` ``
+/// Dual-band (`low` + `high`) target waveform for a single LRA actuator
+/// (`` `[実機検証済み (Joy-Con 2 L/R)]` ``).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HdRumble2Actuator {
@@ -91,7 +90,7 @@ impl HdRumble2Actuator {
     }
 }
 
-/// Tuning parameters for Switch 2 HD Rumble 2 encoding (`` `[コミュニティ知見・要実機検証]` ``).
+/// Tuning parameters for Switch 2 HD Rumble 2 encoding (`` `[実機検証済み (Joy-Con 2 L/R)]` ``).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HdRumble2EncodeOptions {

@@ -60,9 +60,9 @@ Switch 2 コントローラーの BLE プロトコルは公式公開されてお
 | **Command Response** | `c765a961-d9d8-4d36-a20a-5315b111836a` | `Notify` **`[実機検証済み (全3機種)]`** | コマンド応答 / SPI Flash 読み出し応答 (`0x02 0x01 0x01 0x04`) |
 | **Large Command Write** | `4147423d-fdae-4df7-a4f7-d23e5df59f8d` | `WriteWithoutResponse` `[コミュニティ知見・GATT確認済み]` | 大容量コマンド / FW 更新チャネル |
 | **Joy-Con 2 (L) Output** | `ce49a830-dced-48ae-931e-c8cf88aadbea` | `WriteWithoutResponse` `[コミュニティ知見・GATT確認済み]` | HD 振動 2 ＋ コマンド送信 |
-| **Joy-Con 2 (L) Rumble** | `289326cb-a471-485d-a8f4-240c14f18241` | `WriteWithoutResponse` `[コミュニティ知見・GATT確認済み]` | HD 振動 2 専用出力 (`0x0012`) |
+| **Joy-Con 2 (L) Rumble** | `289326cb-a471-485d-a8f4-240c14f18241` | `WriteWithoutResponse` **`[実機検証済み (音楽再生確認)]`** | HD 振動 2 専用出力 (`0x0012`) |
 | **Joy-Con 2 (R) Output** | `65a724b3-f1e7-4a61-8078-a342376b27ff` | `WriteWithoutResponse` | HD 振動 2 ＋ コマンド送信（LED 等） |
-| **Joy-Con 2 (R) Rumble** | `fa19b0fb-cd1f-46a7-84a1-bbb09e00c149` | `WriteWithoutResponse` `[コミュニティ知見・要実機検証]` | HD 振動 2 専用出力 (`0x0012`) |
+| **Joy-Con 2 (R) Rumble** | `fa19b0fb-cd1f-46a7-84a1-bbb09e00c149` | `WriteWithoutResponse` **`[実機検証済み (音楽再生確認)]`** | HD 振動 2 専用出力 (`0x0012`) |
 | **Pro Controller 2 Output** | `3dacbc7e-6955-40b5-8eaf-6f9809e8b379` | `WriteWithoutResponse` | HD 振動 2 ＋ コマンド送信（LED 等） |
 | **Pro Controller 2 Rumble** | `cc483f51-9258-427d-a939-630c31f72b05` | `WriteWithoutResponse` `[コミュニティ知見・要実機検証]` | HD 振動 2 専用出力 (`0x0012`) |
 | **NSO GameCube Output** | `af95885e-44b3-4a24-9cf0-483cc129469a` | `WriteWithoutResponse` | HD 振動 2 ＋ コマンド送信 |
@@ -266,11 +266,11 @@ FW 2.0.0+ の Pro Controller 2 実機採取 (`491` パケット: マイク無し
   - 各 3 バイトを `unpack_stick_12bit` で展開：`[0..3]=Center(X,Y)`, `[3..6]=MaxDelta(X,Y)`, `[6..9]=MinDelta(X,Y)`
   - 未使用領域は `0xFF` 埋め
 
-### 5.3 Output Report 構造（HD 振動 2 連続波形）`[コミュニティ知見・要実機検証]`
+### 5.3 Output Report 構造（HD 振動 2 連続波形）`[実機検証済み (Joy-Con 2 L/R 音楽再生確認)]`
 
 #### 5.3.1 事前有効化コマンド (`0x0A 0x91 0x01 0x08`)
 
-`COMMAND_WRITE` (`649d4ac9-...`) へ 28 bytes の有効化コマンドを送信することで、専用 Rumble Characteristic からの連続波形再生を有効化する報告がある（`SDL_hidapi_switch2.c` / `joycon2cpp`）：
+`COMMAND_WRITE` (`649d4ac9-...`) へ 28 bytes の有効化コマンドを送信することで、専用 Rumble Characteristic からの連続波形再生を有効化できる（Joy-Con 2 L/R 実機での連続波形・音楽再生を確認済み、ProCon 2 / NSO GC 向け UUID は `[コミュニティ知見・要実機検証]`）：
 
 ```text
 0A 91 01 08 00 14 00 00 01 FF FF FF FF FF FF FF FF 35 00 46 00 00 00 00 00 00 00 00
@@ -378,7 +378,9 @@ Step 1-1 で `joy2-cli` をビルドした直後、以下の順で **Joy-Con 2 (
 - [x] Joy-Con 2 (L) / (R) 光学マウス（`0x09..=0x0D` 5B、接地・宙浮き閾値 `0x40`、L の IMU オフセット `0x0E`/`0x0F`・R の NFC 1B 差分）確定
 - [x] `joy2-cli monitor` ライブ実機確認（JC2 L/R 光学マウス・1D スライダー・IMU・`0x09 0x91` Player LED `0x01`・`0x0A 0x91` Haptic Preset `0x03`・`--factory-cal`）完了
 - [x] 全 3 機種での `c765a961-...` 経由 `0x02 0x91` SPI Flash 応答（`0x00013000` シリアル/VID・PID/RGB色、`0x000130A8` / `0x000130E8` 工場スティック校正、`joy2-cli info`）実機検証完了
-- [ ] **追加検証余地**: 生 5-byte LRA 連続波形 (`OUTPUT_*` / `RUMBLE_JOYCON2_L`) エンコーディング解析、90° 回転ベンチマークによるジャイロ `dps/LSB` 最終確認
+- [x] **HD 振動 2 生 5-byte LRA 連続波形 (`RUMBLE_JOYCON2_L` / `RUMBLE_JOYCON2_R`, `0x0A 91 01 08`, 42B パケット)** の実機音階再生検証完了（L+R ステレオ演奏含む）
+- [x] **ホストボンディング (`0x15`) / ボタン押下再接続 (`0x0553`)** の実機検証完了
+- [ ] **追加検証余地**: Pro Controller 2 / NSO GC 向け `RUMBLE_*` UUID の実機再生確認、90° 回転ベンチマークによるジャイロ `dps/LSB` 最終確認
 
 ### 7.4 Phase 3 (NFC / Experimental Audio) 実機プローブチェックリスト（Step 3-2）
 以下は `[コミュニティ知見・要実機検証]` 項目の実機確認用チェックリストであり、実機プローブ完了後にのみ `[x]` / `[実機検証済み]` へ更新する。

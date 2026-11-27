@@ -14,7 +14,7 @@ use joy2_input::{
     DirectionConfig, GestureConfig, ImuState, InputEvent, InputPipeline, InputPipelineConfig,
     InputSnapshot, MouseState, PowerInfo, StickCalibration, StickRaw, StickSide,
 };
-use joy2_protocol::BtAddress;
+use joy2_protocol::{BtAddress, HdRumble2Actuator};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -550,6 +550,33 @@ impl PairedJoyCon2 {
     /// Cancels any pending scheduled haptic pulses on both halves.
     pub async fn stop_haptics(&self) -> Result<(), Joy2Error> {
         let (r_l, r_r) = tokio::join!(self.left.stop_haptics(), self.right.stop_haptics());
+        r_l.and(r_r)
+    }
+
+    /// Initializes the raw continuous HD Rumble 2 subsystem on both halves (`0x07 91` + `0x0A 91`).
+    pub async fn init_hd_rumble(&self) -> Result<(), Joy2Error> {
+        let (r_l, r_r) = tokio::join!(self.left.init_hd_rumble(), self.right.init_hd_rumble());
+        r_l.and(r_r)
+    }
+
+    /// Plays continuous HD Rumble 2 tones on the Left and Right halves simultaneously for
+    /// `duration` (`<= 2 s`), automatically stopping when the lease expires.
+    pub async fn play_hd_rumble_tone(
+        &self,
+        left: HdRumble2Actuator,
+        right: HdRumble2Actuator,
+        duration: Duration,
+    ) -> Result<(), Joy2Error> {
+        let (r_l, r_r) = tokio::join!(
+            self.left.play_hd_rumble_tone(left, duration),
+            self.right.play_hd_rumble_tone(right, duration),
+        );
+        r_l.and(r_r)
+    }
+
+    /// Stops any active continuous HD Rumble 2 waveform playback on both halves.
+    pub async fn stop_hd_rumble(&self) -> Result<(), Joy2Error> {
+        let (r_l, r_r) = tokio::join!(self.left.stop_hd_rumble(), self.right.stop_hd_rumble());
         r_l.and(r_r)
     }
 

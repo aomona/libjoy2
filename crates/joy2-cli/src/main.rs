@@ -17,9 +17,9 @@ use libjoy2::{
     AdvertisementMode, AudioEvent, BleConnection, BleScanner, BondResult, BtAddress, Button,
     Buttons, CharProperties, ChordMode, ChordRule, ConnectionState, Controller, ControllerConfig,
     ControllerEvent, DiscoveredDevice, GattProfile, GestureConfig, HapticPattern, HapticPreset,
-    HeadsetJackState, ImuConfig, InputEvent, Joy2Error, Joy2Manager, MouseAxisLock, MouseConfig,
-    NfcEvent, Orientation, PairConnectionState, PairSide, PairedConfig, PairedEvent, PairedJoyCon2,
-    PlayerLedMask, PlayerLedPattern, ScanFilter, Transport, WriteMode,
+    HdRumble2Actuator, HeadsetJackState, ImuConfig, InputEvent, Joy2Error, Joy2Manager,
+    MouseAxisLock, MouseConfig, NfcEvent, Orientation, PairConnectionState, PairSide, PairedConfig,
+    PairedEvent, PairedJoyCon2, PlayerLedMask, PlayerLedPattern, ScanFilter, Transport, WriteMode,
     detect_local_bluetooth_address,
 };
 use std::collections::HashMap;
@@ -159,6 +159,9 @@ enum Commands {
         /// Trigger a double-tap HD Rumble 2 confirmation pattern after connecting
         #[arg(long)]
         double_tap_rumble: bool,
+        /// Play a 250ms pitched HD Rumble 2 continuous waveform tone (Hz, e.g. 440) after connecting
+        #[arg(long)]
+        rumble_tone: Option<f32>,
         /// Enable IMU wrist-twist dial step detection (15 deg/step around roll axis)
         #[arg(long)]
         twist_dial: bool,
@@ -359,6 +362,7 @@ struct MonitorOptions {
     blink_leds: bool,
     rumble_preset: Option<String>,
     double_tap_rumble: bool,
+    rumble_tone: Option<f32>,
     twist_dial: bool,
     imu_interval_ms: u64,
     factory_cal: bool,
@@ -480,6 +484,7 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
             blink_leds,
             rumble_preset,
             double_tap_rumble,
+            rumble_tone,
             twist_dial,
             imu_interval_ms,
             factory_cal,
@@ -505,6 +510,7 @@ async fn run(cli: Cli) -> Result<(), Joy2Error> {
                 blink_leds,
                 rumble_preset,
                 double_tap_rumble,
+                rumble_tone,
                 twist_dial,
                 imu_interval_ms,
                 factory_cal,
@@ -906,6 +912,14 @@ async fn cmd_monitor(opts: MonitorOptions) -> Result<(), Joy2Error> {
     } else if let Some(sample_id) = parsed_rumble {
         println!("Playing haptic preset (id={sample_id:#04x})...");
         controller.play_haptic_preset(sample_id).await?;
+    } else if let Some(hz) = opts.rumble_tone {
+        println!("Playing 250ms HD Rumble 2 tone ({hz:.1} Hz)...");
+        controller
+            .play_hd_rumble_tone(
+                HdRumble2Actuator::single(hz, 0.5),
+                Duration::from_millis(250),
+            )
+            .await?;
     }
     if opts.factory_cal {
         let applied = controller.apply_factory_stick_calibration().await?;

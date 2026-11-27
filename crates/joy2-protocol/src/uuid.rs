@@ -51,7 +51,7 @@ pub const RUMBLE_JOYCON2_L: Uuid = uuid!("289326cb-a471-485d-a8f4-240c14f18241")
 /// Output (HD Rumble 2 + command) characteristic for Joy-Con 2 (R).
 pub const OUTPUT_JOYCON2_R: Uuid = uuid!("65a724b3-f1e7-4a61-8078-a342376b27ff");
 
-/// Dedicated vibration output characteristic for Joy-Con 2 (R) (`WriteWithoutResponse`, `` `[コミュニティ知見・要実機検証]` ``).
+/// Dedicated vibration output characteristic for Joy-Con 2 (R) (`WriteWithoutResponse`, `` `[実機検証済み]` ``).
 pub const RUMBLE_JOYCON2_R: Uuid = uuid!("fa19b0fb-cd1f-46a7-84a1-bbb09e00c149");
 
 /// Output (HD Rumble 2 + command) characteristic for Pro Controller 2.
@@ -122,7 +122,7 @@ pub const fn output_uuid_for(kind: DeviceKind) -> Option<Uuid> {
 
 /// Returns the dedicated HD Rumble 2 output characteristic UUID (`0x0012`) for `kind`, if any.
 ///
-/// `` `[コミュニティ知見・要実機検証]` ``
+/// (`RUMBLE_JOYCON2_L` / `RUMBLE_JOYCON2_R`: `` `[実機検証済み]` ``, `RUMBLE_PROCON2`: `` `[コミュニティ知見・要実機検証]` ``)
 #[must_use]
 pub const fn rumble_uuid_for(kind: DeviceKind) -> Option<Uuid> {
     match kind {

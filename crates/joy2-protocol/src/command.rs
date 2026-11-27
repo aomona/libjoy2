@@ -178,7 +178,7 @@ pub const fn build_play_haptic_preset(sample_id: u8) -> [u8; 12] {
 }
 
 /// Builds the `0x0A 0x91 0x01 0x08` BLE command that enables raw HD Rumble 2 waveform streaming
-/// (`` `[コミュニティ知見・要実機検証]` ``).
+/// (`` `[実機検証済み (Joy-Con 2 L/R)]` ``).
 #[must_use]
 pub const fn build_enable_hd_rumble() -> [u8; 28] {
     [

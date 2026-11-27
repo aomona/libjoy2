@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use futures::stream;
 use joy2_protocol::uuid::{
     COMMAND_RESPONSE, COMMAND_WRITE, PRIMARY_SERVICE, infer_kind_from_characteristics,
+    rumble_uuid_for,
 };
 use joy2_protocol::{AdvertisementInfo, BtAddress, CaptureDirection, CaptureRecord, DeviceKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -209,6 +210,7 @@ impl ReplayTransport {
 
     pub(crate) fn open_connection(&self) -> ReplayConnection {
         ReplayConnection {
+            kind: self.kind,
             records: self.records.clone(),
             subscribed: BTreeSet::new(),
             writes: Arc::clone(&self.writes),
@@ -397,6 +399,7 @@ impl BleScanner for MultiReplayScanner {
 
 /// Connection replaying RX notifications from captured trace records.
 pub struct ReplayConnection {
+    kind: DeviceKind,
     records: Vec<CaptureRecord>,
     subscribed: BTreeSet<Uuid>,
     writes: Arc<Mutex<Vec<RecordedWrite>>>,
@@ -443,6 +446,12 @@ impl BleConnection for ReplayConnection {
         chars
             .entry(COMMAND_WRITE)
             .or_insert(CharProperties::WRITE | CharProperties::WRITE_WITHOUT_RESPONSE);
+        if let Some(rumble_uuid) = rumble_uuid_for(self.kind) {
+            chars
+                .entry(rumble_uuid)
+                .and_modify(|existing| *existing |= CharProperties::WRITE_WITHOUT_RESPONSE)
+                .or_insert(CharProperties::WRITE_WITHOUT_RESPONSE);
+        }
         if self.expose_command_response || !self.spi_pages.is_empty() {
             chars
                 .entry(COMMAND_RESPONSE)

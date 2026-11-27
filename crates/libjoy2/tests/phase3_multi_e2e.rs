@@ -1,7 +1,10 @@
-use joy2_protocol::uuid::{COMMAND_WRITE, INPUT_JOYCON2_L, INPUT_JOYCON2_R, PRIMARY_SERVICE};
+use joy2_protocol::uuid::{
+    COMMAND_WRITE, INPUT_JOYCON2_L, INPUT_JOYCON2_R, PRIMARY_SERVICE, RUMBLE_JOYCON2_L,
+};
 use joy2_protocol::{
     AdvertisementInfo, AdvertisementMode, BtAddress, CaptureDirection, CaptureRecord,
-    NINTENDO_BLE_COMPANY_ID, SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL,
+    HdRumble2Actuator, NINTENDO_BLE_COMPANY_ID, SPI_ADDR_FACTORY_DEVICE_INFO,
+    SPI_ADDR_PRIMARY_STICK_CAL,
 };
 use libjoy2::transport::mock::{MultiReplayTransport, ReplayTransport};
 use libjoy2::{
@@ -811,5 +814,91 @@ async fn wait_for_wake_reconnects_after_button_wake_and_applies_keepalive_leds()
     assert_eq!(
         controller.snapshot().connection_state,
         ConnectionState::Disconnected
+    );
+}
+
+#[tokio::test]
+async fn controller_hd_rumble_tone_auto_inits_and_auto_stops_on_lease_expiry() {
+    let idle_l = jc2l_packet(1, 0x00, [0x00, 0x08, 0x80]);
+    let transport = ReplayTransport::from_records(
+        "jc2l-rumble-lease",
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Left,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_L,
+            &idle_l,
+            None,
+        )],
+    )
+    .with_keep_open(true);
+
+    let manager = Joy2Manager::with_transport(transport.clone());
+    let (_, controller, _) = manager
+        .connect_first(
+            ScanFilter::default(),
+            Duration::from_secs(1),
+            ControllerConfig::default().with_command_write_pacing(Duration::ZERO),
+        )
+        .await
+        .unwrap();
+
+    controller
+        .play_hd_rumble_tone(
+            HdRumble2Actuator::single(440.0, 0.5),
+            Duration::from_millis(65),
+        )
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let writes = transport.recorded_writes();
+    let cmd_writes: Vec<Vec<u8>> = writes
+        .iter()
+        .filter(|w| w.characteristic == COMMAND_WRITE)
+        .map(|w| w.data.clone())
+        .collect();
+    assert_eq!(
+        cmd_writes[0],
+        libjoy2::build_vendor_91_command(0x07, 0x01, &[])
+    );
+    assert_eq!(cmd_writes[1], libjoy2::build_enable_hd_rumble());
+
+    let rumble_writes: Vec<Vec<u8>> = writes
+        .iter()
+        .filter(|w| w.characteristic == RUMBLE_JOYCON2_L)
+        .map(|w| w.data.clone())
+        .collect();
+    assert!(
+        rumble_writes.len() >= 2,
+        "expected at least one active packet plus automatic stop packet, got {}",
+        rumble_writes.len()
+    );
+    assert_eq!(rumble_writes[0][1], libjoy2::HD_RUMBLE2_OPCODE_ACTIVE);
+    assert_eq!(rumble_writes[1][1] & 0x0F, 1);
+    let last = rumble_writes.last().unwrap();
+    assert_eq!(last[1] & 0xF0, libjoy2::HD_RUMBLE2_OPCODE_STOP);
+
+    let before = rumble_writes.len();
+    controller
+        .play_hd_rumble_tone(
+            HdRumble2Actuator::single(523.25, 0.4),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    controller.sleep_and_disconnect().await.unwrap();
+
+    let after_writes: Vec<Vec<u8>> = transport
+        .recorded_writes()
+        .into_iter()
+        .filter(|w| w.characteristic == RUMBLE_JOYCON2_L)
+        .map(|w| w.data)
+        .collect();
+    assert!(after_writes.len() > before);
+    assert_eq!(
+        after_writes.last().unwrap()[1] & 0xF0,
+        libjoy2::HD_RUMBLE2_OPCODE_STOP
     );
 }

@@ -27,13 +27,14 @@ use joy2_protocol::{
 };
 use joy2_protocol::{
     BtAddress, CMD_BLUETOOTH_PAIRING, Capabilities, DecodedInputReport, DeviceKind, FeatureMask,
-    HD_RUMBLE2_BLE_PACKET_LEN, HapticPreset, PlayerLedMask, PowerInfo,
-    SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL, SPI_ADDR_SECONDARY_STICK_CAL,
-    SPI_LEN_FACTORY_DEVICE_INFO, SPI_LEN_STICK_CAL_READ, SUBCMD_BOND_CONFIRM_LTK,
-    SUBCMD_BOND_EXCHANGE_ADDRESSES, SUBCMD_BOND_EXCHANGE_KEYS, SUBCMD_BOND_FINALISE,
-    VendorResponseFrame, build_activate_features, build_bond_confirm_ltk_payload,
-    build_bond_exchange_addresses_payload, build_bond_exchange_keys_payload,
-    build_bond_finalise_payload, build_enable_hd_rumble, build_play_haptic_preset,
+    HD_RUMBLE2_BLE_PACKET_LEN, HapticPreset, HdRumble2Actuator, HdRumble2EncodeOptions,
+    PlayerLedMask, PowerInfo, SPI_ADDR_FACTORY_DEVICE_INFO, SPI_ADDR_PRIMARY_STICK_CAL,
+    SPI_ADDR_SECONDARY_STICK_CAL, SPI_LEN_FACTORY_DEVICE_INFO, SPI_LEN_STICK_CAL_READ,
+    SUBCMD_BOND_CONFIRM_LTK, SUBCMD_BOND_EXCHANGE_ADDRESSES, SUBCMD_BOND_EXCHANGE_KEYS,
+    SUBCMD_BOND_FINALISE, VendorResponseFrame, build_activate_features,
+    build_bond_confirm_ltk_payload, build_bond_exchange_addresses_payload,
+    build_bond_exchange_keys_payload, build_bond_finalise_payload, build_enable_hd_rumble,
+    build_hd_rumble2_packet_for, build_hd_rumble2_stop_packet, build_play_haptic_preset,
     build_set_feature_mask, build_set_player_leds, build_spi_flash_read, build_vendor_91_command,
     decode_input_report, parse_bond_exchange_addresses_response,
 };
@@ -583,6 +584,19 @@ enum ActorCommand {
         reply: oneshot::Sender<Result<(), Joy2Error>>,
     },
     StopHaptics,
+    InitHdRumble {
+        reply: oneshot::Sender<Result<(), Joy2Error>>,
+    },
+    PlayHdRumbleTone {
+        left: HdRumble2Actuator,
+        right: Option<HdRumble2Actuator>,
+        duration: Duration,
+        options: HdRumble2EncodeOptions,
+        reply: oneshot::Sender<Result<(), Joy2Error>>,
+    },
+    StopHdRumble {
+        reply: oneshot::Sender<Result<(), Joy2Error>>,
+    },
     SetPlayerLedPattern {
         pattern: PlayerLedPattern,
         reply: oneshot::Sender<Result<(), Joy2Error>>,
@@ -885,7 +899,7 @@ impl Controller {
     }
 
     /// Sends the `0x0A 0x91 0x01 0x08` command enabling raw continuous HD Rumble 2 waveform streaming
-    /// (`` `[コミュニティ知見・要実機検証]` ``).
+    /// (`` `[実機検証済み (Joy-Con 2 L/R)]` ``).
     pub async fn enable_hd_rumble(&self) -> Result<(), Joy2Error> {
         if !self.capabilities.has_haptics {
             return Err(Joy2Error::UnsupportedCapability("haptics"));
@@ -898,9 +912,105 @@ impl Controller {
         .await
     }
 
+    /// Initializes the raw continuous HD Rumble 2 subsystem (`0x07 91 01 01` + `0x0A 91 01 08`)
+    /// through paced `COMMAND_WRITE` framing and remembers enabled state across automatic reconnects
+    /// (`` `[実機検証済み (Joy-Con 2 L/R)]` ``).
+    pub async fn init_hd_rumble(&self) -> Result<(), Joy2Error> {
+        if !self.capabilities.has_haptics {
+            return Err(Joy2Error::UnsupportedCapability("haptics"));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::InitHdRumble { reply: reply_tx })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
+    }
+
+    /// Plays a continuous HD Rumble 2 tone/chord (`actuator`) for up to `duration` (clamped to `2 s`),
+    /// auto-initializing HD Rumble 2 if needed, refreshing frames cleanly, and sending an automatic
+    /// stop packet when `duration` expires or [`Controller::sleep_and_disconnect`] is called
+    /// (`` `[実機検証済み (Joy-Con 2 L/R)]` ``).
+    pub async fn play_hd_rumble_tone(
+        &self,
+        actuator: HdRumble2Actuator,
+        duration: Duration,
+    ) -> Result<(), Joy2Error> {
+        self.play_hd_rumble_with_options(
+            actuator,
+            None,
+            duration,
+            HdRumble2EncodeOptions::default(),
+        )
+        .await
+    }
+
+    /// Plays distinct `left` and `right` HD Rumble 2 actuator waveforms (used on Pro Controller 2;
+    /// Joy-Con 2 (L) uses `left` and Joy-Con 2 (R) uses `right`) for up to `duration` (`<= 2 s`)
+    /// with automatic stop on lease expiry.
+    pub async fn play_hd_rumble_dual(
+        &self,
+        left: HdRumble2Actuator,
+        right: HdRumble2Actuator,
+        duration: Duration,
+    ) -> Result<(), Joy2Error> {
+        self.play_hd_rumble_with_options(
+            left,
+            Some(right),
+            duration,
+            HdRumble2EncodeOptions::default(),
+        )
+        .await
+    }
+
+    /// Plays a bounded continuous HD Rumble 2 waveform with explicit [`HdRumble2EncodeOptions`],
+    /// auto-initializing and automatically sending a stop frame upon lease expiry (`<= 2 s`).
+    pub async fn play_hd_rumble_with_options(
+        &self,
+        left: HdRumble2Actuator,
+        right: Option<HdRumble2Actuator>,
+        duration: Duration,
+        options: HdRumble2EncodeOptions,
+    ) -> Result<(), Joy2Error> {
+        if !self.capabilities.has_haptics {
+            return Err(Joy2Error::UnsupportedCapability("haptics"));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::PlayHdRumbleTone {
+                left,
+                right,
+                duration,
+                options,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
+    }
+
+    /// Immediately stops any active continuous HD Rumble 2 playback and transmits a stop packet.
+    pub async fn stop_hd_rumble(&self) -> Result<(), Joy2Error> {
+        if !self.capabilities.has_haptics {
+            return Err(Joy2Error::UnsupportedCapability("haptics"));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::StopHdRumble { reply: reply_tx })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))?
+    }
+
     /// Writes a 42-byte raw HD Rumble 2 waveform packet directly to the controller's dedicated
     /// `0x0012` rumble characteristic (`RUMBLE_*`), bypassing `COMMAND_WRITE` pacing
-    /// (`` `[コミュニティ知見・要実機検証]` ``).
+    /// (`` `[実機検証済み (Joy-Con 2 L/R)]` ``).
     pub async fn write_hd_rumble(
         &self,
         packet: [u8; HD_RUMBLE2_BLE_PACKET_LEN],
@@ -1266,6 +1376,138 @@ fn build_exported_profile(
     }
 }
 
+const MAX_HD_RUMBLE_LEASE: Duration = Duration::from_secs(2);
+const HD_RUMBLE_TICK_INTERVAL: Duration = Duration::from_millis(20);
+
+struct HdRumbleLeaseRequest {
+    left: HdRumble2Actuator,
+    right: Option<HdRumble2Actuator>,
+    duration: Duration,
+    options: HdRumble2EncodeOptions,
+}
+
+#[derive(Default)]
+struct HdRumbleLeaseState {
+    enabled_ever: bool,
+    enabled_this_conn: bool,
+    seq: u8,
+    active: bool,
+    target: Option<(
+        HdRumble2Actuator,
+        Option<HdRumble2Actuator>,
+        HdRumble2EncodeOptions,
+    )>,
+    lease_until: Option<Instant>,
+    next_tick: Option<Instant>,
+}
+
+impl HdRumbleLeaseState {
+    async fn ensure_init(
+        &mut self,
+        conn: &mut dyn BleConnection,
+        last_cmd_write_at: &mut Option<Instant>,
+        pacing: Duration,
+    ) -> Result<(), Joy2Error> {
+        if self.enabled_this_conn {
+            return Ok(());
+        }
+        let step0 = build_vendor_91_command(0x07, 0x01, &[]);
+        write_command_paced(conn, last_cmd_write_at, pacing, &step0).await?;
+        let step1 = build_enable_hd_rumble();
+        write_command_paced(conn, last_cmd_write_at, pacing, &step1).await?;
+        self.enabled_ever = true;
+        self.enabled_this_conn = true;
+        Ok(())
+    }
+
+    async fn write_current_frame(
+        &mut self,
+        conn: &mut dyn BleConnection,
+        kind: DeviceKind,
+    ) -> Result<(), Joy2Error> {
+        let Some((left, right_opt, options)) = self.target else {
+            return Ok(());
+        };
+        let rumble_uuid =
+            rumble_uuid_for(kind).ok_or(Joy2Error::UnsupportedCapability("hd_rumble_uuid"))?;
+        let pkt =
+            build_hd_rumble2_packet_for(kind, left, right_opt.unwrap_or(left), self.seq, options);
+        self.seq = (self.seq + 1) & 0x0F;
+        conn.write(rumble_uuid, &pkt, WriteMode::WithoutResponse)
+            .await
+    }
+
+    async fn start_lease(
+        &mut self,
+        conn: &mut dyn BleConnection,
+        kind: DeviceKind,
+        last_cmd_write_at: &mut Option<Instant>,
+        pacing: Duration,
+        req: HdRumbleLeaseRequest,
+    ) -> Result<(), Joy2Error> {
+        if req.duration.is_zero() {
+            return self.stop(conn, kind).await;
+        }
+        self.ensure_init(conn, last_cmd_write_at, pacing).await?;
+        let now = Instant::now();
+        let clamped = req.duration.min(MAX_HD_RUMBLE_LEASE);
+        let until = now + clamped;
+        self.target = Some((req.left, req.right, req.options));
+        self.active = true;
+        self.lease_until = Some(until);
+        self.write_current_frame(conn, kind).await?;
+        self.next_tick = Some((now + HD_RUMBLE_TICK_INTERVAL).min(until));
+        Ok(())
+    }
+
+    async fn tick(
+        &mut self,
+        conn: &mut dyn BleConnection,
+        kind: DeviceKind,
+    ) -> Result<(), Joy2Error> {
+        let Some(until) = self.lease_until else {
+            self.next_tick = None;
+            return Ok(());
+        };
+        let now = Instant::now();
+        if now >= until {
+            return self.stop(conn, kind).await;
+        }
+        self.write_current_frame(conn, kind).await?;
+        self.next_tick = Some((now + HD_RUMBLE_TICK_INTERVAL).min(until));
+        Ok(())
+    }
+
+    async fn stop(
+        &mut self,
+        conn: &mut dyn BleConnection,
+        kind: DeviceKind,
+    ) -> Result<(), Joy2Error> {
+        let was_active = self.active;
+        self.active = false;
+        self.target = None;
+        self.lease_until = None;
+        self.next_tick = None;
+        if !was_active {
+            return Ok(());
+        }
+        let rumble_uuid =
+            rumble_uuid_for(kind).ok_or(Joy2Error::UnsupportedCapability("hd_rumble_uuid"))?;
+        let pkt = build_hd_rumble2_stop_packet(kind, self.seq);
+        self.seq = (self.seq + 1) & 0x0F;
+        conn.write(rumble_uuid, &pkt, WriteMode::WithoutResponse)
+            .await
+    }
+
+    fn on_link_down(&mut self) {
+        self.enabled_this_conn = false;
+        self.active = false;
+        self.target = None;
+        self.lease_until = None;
+        self.next_tick = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_controller_actor(
     id: DeviceId,
@@ -1304,6 +1546,7 @@ async fn run_controller_actor(
     let mut led_blink_on = true;
     let mut next_led_at: Option<Instant> = None;
     let mut last_cmd_write_at: Option<Instant> = None;
+    let mut hd_rumble = HdRumbleLeaseState::default();
 
     let mut notif_stream = match conn.notifications().await {
         Ok(s) => s,
@@ -1353,6 +1596,8 @@ async fn run_controller_actor(
             tokio::pin!(next_haptic_sleep);
             let next_led_sleep = next_led_at.map(tokio::time::sleep_until);
             tokio::pin!(next_led_sleep);
+            let next_rumble_sleep = hd_rumble.next_tick.map(tokio::time::sleep_until);
+            tokio::pin!(next_rumble_sleep);
 
             tokio::select! {
                 maybe_pkt = notif_stream.next() => {
@@ -1543,6 +1788,18 @@ async fn run_controller_actor(
                         next_led_at = None;
                     }
                 }
+                () = async {
+                    if let Some(timer) = next_rumble_sleep.as_mut().as_pin_mut() {
+                        timer.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Err(err) = hd_rumble.tick(conn.as_mut(), kind).await {
+                        warn!(id = %id, "scheduled HD Rumble 2 tick failed: {err}");
+                        hd_rumble.on_link_down();
+                    }
+                }
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
                         manual_stop = true;
@@ -1597,6 +1854,55 @@ async fn run_controller_actor(
                         ActorCommand::StopHaptics => {
                             haptic_queue.clear();
                             next_haptic_at = None;
+                        }
+                        ActorCommand::InitHdRumble { reply } => {
+                            let res = if kind.capabilities().has_haptics {
+                                hd_rumble
+                                    .ensure_init(
+                                        conn.as_mut(),
+                                        &mut last_cmd_write_at,
+                                        config.command_write_pacing,
+                                    )
+                                    .await
+                            } else {
+                                Err(Joy2Error::UnsupportedCapability("haptics"))
+                            };
+                            let _ = reply.send(res);
+                        }
+                        ActorCommand::PlayHdRumbleTone {
+                            left,
+                            right,
+                            duration,
+                            options,
+                            reply,
+                        } => {
+                            let res = if kind.capabilities().has_haptics {
+                                hd_rumble
+                                    .start_lease(
+                                        conn.as_mut(),
+                                        kind,
+                                        &mut last_cmd_write_at,
+                                        config.command_write_pacing,
+                                        HdRumbleLeaseRequest {
+                                            left,
+                                            right,
+                                            duration,
+                                            options,
+                                        },
+                                    )
+                                    .await
+                            } else {
+                                Err(Joy2Error::UnsupportedCapability("haptics"))
+                            };
+                            let _ = reply.send(res);
+                        }
+                        ActorCommand::StopHdRumble { reply } => {
+                            let res = if kind.capabilities().has_haptics {
+                                hd_rumble.stop(conn.as_mut(), kind).await
+                            } else {
+                                Err(Joy2Error::UnsupportedCapability("haptics"))
+                            };
+                            let _ = reply.send(res);
                         }
                         ActorCommand::SetPlayerLedPattern { pattern, reply } => {
                             let frame = build_set_player_leds(led_mask_for(pattern, true));
@@ -1696,6 +2002,9 @@ async fn run_controller_actor(
                             ));
                         }
                         ActorCommand::Disconnect { clear_outputs, reply } => {
+                            if clear_outputs && hd_rumble.active {
+                                let _ = hd_rumble.stop(conn.as_mut(), kind).await;
+                            }
                             if clear_outputs && kind.capabilities().player_led_count > 0 {
                                 let frame = build_set_player_leds(0x00);
                                 let _ = write_command_paced(
@@ -1718,6 +2027,7 @@ async fn run_controller_actor(
         haptic_queue.clear();
         next_haptic_at = None;
         next_led_at = None;
+        hd_rumble.on_link_down();
         #[cfg(feature = "experimental-audio")]
         opus_assembler.reset();
         while let Some(entry) = pending_cmds.pop_front() {
@@ -1902,6 +2212,15 @@ async fn run_controller_actor(
                             conn = new_conn;
                             notif_stream = new_stream;
                             last_cmd_write_at = None;
+                            if hd_rumble.enabled_ever {
+                                let _ = hd_rumble
+                                    .ensure_init(
+                                        conn.as_mut(),
+                                        &mut last_cmd_write_at,
+                                        config.command_write_pacing,
+                                    )
+                                    .await;
+                            }
                             if let Some(pat) = led_pattern {
                                 led_blink_on = true;
                                 let frame = build_set_player_leds(led_mask_for(pat, led_blink_on));
@@ -1965,7 +2284,10 @@ fn handle_reconnect_cmd(
         Some(ActorCommand::Write { reply, .. })
         | Some(ActorCommand::SetFeatureMask { reply, .. })
         | Some(ActorCommand::PlayHapticPattern { reply, .. })
-        | Some(ActorCommand::SetPlayerLedPattern { reply, .. }) => {
+        | Some(ActorCommand::SetPlayerLedPattern { reply, .. })
+        | Some(ActorCommand::InitHdRumble { reply })
+        | Some(ActorCommand::PlayHdRumbleTone { reply, .. })
+        | Some(ActorCommand::StopHdRumble { reply }) => {
             let _ = reply.send(Err(Joy2Error::Disconnected("reconnecting".into())));
             false
         }
