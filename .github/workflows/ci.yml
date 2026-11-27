@@ -24,6 +24,13 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Verify per-crate license files match root
+        run: |
+          for pkg in joy2-protocol joy2-input libjoy2 joy2-cli; do
+            diff -q LICENSE-MIT "crates/$pkg/LICENSE-MIT"
+            diff -q LICENSE-APACHE "crates/$pkg/LICENSE-APACHE"
+          done
+
       - name: Check core and feature matrix
         run: |
           cargo check -p joy2-protocol
@@ -44,6 +51,21 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --all-features
+
+      - name: Verify workspace packaging (publish dry-run)
+        run: cargo publish --workspace --dry-run
+
+  msrv:
+    name: MSRV (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux BLE system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace against MSRV
+        run: cargo check --workspace --all-targets --all-features
 
   test:
     name: Test (${{ matrix.os }})

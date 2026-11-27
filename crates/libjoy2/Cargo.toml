@@ -9,6 +9,7 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "Cross-platform Rust library for Nintendo Switch 2 Joy-Con 2 and Pro Controller 2 over BLE"
+exclude = ["tests/"]
 
 [features]
 default = ["ble-btleplug"]
@@ -34,6 +35,14 @@ serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 joy2-protocol = { workspace = true, features = ["serde"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
 
 [[example]]
 name = "left_hand_device"

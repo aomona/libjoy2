@@ -436,10 +436,16 @@ mod tests {
     use crate::transport::mock::ReplayTransport;
     use joy2_input::{Button, ButtonGestureKind, InputEvent};
 
+    const JC2L_SAMPLE_JSONL: &str = concat!(
+        r#"{"timestamp_us":34828,"device_kind":"JoyCon2Left","direction":"rx","characteristic":"cc1bbbb5-7354-4d32-a716-a81cb241a32a","payload_hex":"020c000007d3e78530000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","note":"idle baseline"}"#,
+        "\n",
+        r#"{"timestamp_us":11010503,"device_kind":"JoyCon2Left","direction":"rx","characteristic":"cc1bbbb5-7354-4d32-a716-a81cb241a32a","payload_hex":"660c080007b9c78330000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","note":"buttons 0x08 0x00 0x07"}"#,
+        "\n",
+    );
+
     #[tokio::test]
     async fn manager_enforces_cooldown_and_replays_fixture_with_failsafe() {
-        let jsonl = include_str!("../../../fixtures/jc2l_sample.jsonl");
-        let transport = ReplayTransport::from_jsonl("jc2l-test", jsonl).unwrap();
+        let transport = ReplayTransport::from_jsonl("jc2l-test", JC2L_SAMPLE_JSONL).unwrap();
         let manager = Joy2Manager::with_transport(transport);
 
         let devices = manager.scan(Duration::from_secs(1)).await.unwrap();
@@ -498,8 +504,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_first_returns_immediately_without_waiting_for_timeout() {
-        let jsonl = include_str!("../../../fixtures/jc2l_sample.jsonl");
-        let transport = ReplayTransport::from_jsonl("jc2l-fast", jsonl)
+        let transport = ReplayTransport::from_jsonl("jc2l-fast", JC2L_SAMPLE_JSONL)
             .unwrap()
             .with_discover_delay(Duration::from_millis(20));
         let manager = Joy2Manager::with_transport(transport);

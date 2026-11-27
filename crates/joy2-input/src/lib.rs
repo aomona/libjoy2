@@ -3,6 +3,12 @@
 //! All gesture timers, stick calibrations, directional conversions, dial rotations,
 //! chords, and failsafe resets operate purely on explicit microsecond timestamps (`u64`)
 //! without OS or async-runtime dependencies.
+//!
+//! ## Cargo Features
+//!
+//! - `serde`: enables `Serialize`/`Deserialize` on input configs, events, and snapshots.
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod chord;
 pub mod failsafe;

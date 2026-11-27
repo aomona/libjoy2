@@ -7,7 +7,7 @@ rust-version.workspace = true
 repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
-categories.workspace = true
+categories = ["command-line-utilities", "hardware-support", "game-development"]
 description = "Hardware probe, scanner, and live monitor CLI for libjoy2"
 
 [dependencies]
@@ -16,7 +16,10 @@ joy2-protocol = { workspace = true, features = ["serde", "nfc", "experimental-au
 clap.workspace = true
 futures.workspace = true
 hex.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[lints]
+workspace = true

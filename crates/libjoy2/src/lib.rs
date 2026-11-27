@@ -1,4 +1,56 @@
 //! Cross-platform Rust library for Nintendo Switch 2 controllers over BLE.
+//!
+//! Supports **Joy-Con 2 (L)**, **Joy-Con 2 (R)**, and **Pro Controller 2** with unified input
+//! events, optical mouse tracking, 6-axis IMU attitude/gestures, player LEDs, HD Rumble 2,
+//! SPI flash factory calibration, host bonding (`0x15`) wake-on-button reconnect, multi-controller
+//! management ([`ControllerHub`]), and virtual L+R pairing ([`PairedJoyCon2`]).
+//!
+//! ## Cargo Features
+//!
+//! - `ble-btleplug` *(default)*: cross-platform BLE backend powered by `btleplug`.
+//! - `serde`: `Serialize`/`Deserialize` for controller configs, profiles, and capture records.
+//! - `mock`: exposes [`transport::mock::ReplayTransport`] and multi-device replay helpers for offline tests.
+//! - `nfc`: enables NFC processor monitoring, NTAG215/NDEF helpers, and `Controller::nfc()`.
+//! - `experimental-audio`: enables experimental Pro Controller 2 headset jack/Opus input and `Controller::audio()`.
+//!
+//! ## Quick Start
+//!
+//! ```rust,no_run
+//! # #[cfg(feature = "ble-btleplug")]
+//! # #[allow(dead_code)]
+//! # async fn quickstart() -> Result<(), Box<dyn std::error::Error>> {
+//! use libjoy2::{
+//!     Button, Buttons, ChordMode, ChordRule, ControllerConfig, ControllerEvent, InputEvent,
+//!     Joy2Manager, Orientation, PlayerLedMask, ScanFilter,
+//! };
+//! use std::time::Duration;
+//!
+//! let manager = Joy2Manager::new().await?;
+//! let config = ControllerConfig::default()
+//!     .with_orientation(Orientation::Vertical)
+//!     .with_all_sensors()
+//!     .with_chord_rule(ChordRule {
+//!         id: 1,
+//!         modifiers: Buttons::ZL,
+//!         trigger: Button::DpadUp,
+//!         mode: ChordMode::DelayedOnRelease,
+//!     });
+//!
+//! let (_target, controller, mut events) = manager
+//!     .connect_first(ScanFilter::default(), Duration::from_secs(10), config)
+//!     .await?;
+//! controller.set_player_led_mask(PlayerLedMask::LED_1).await?;
+//!
+//! while let Ok(ev) = events.recv().await {
+//!     if let ControllerEvent::Input(InputEvent::ChordTriggered(chord)) = ev {
+//!         println!("Chord triggered: rule#{}", chord.rule_id);
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg(feature = "experimental-audio")]
 pub mod audio;

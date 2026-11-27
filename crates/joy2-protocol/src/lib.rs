@@ -1,6 +1,14 @@
 //! Pure protocol layer for Nintendo Switch 2 BLE controllers.
 //!
 //! This crate is intentionally independent of any async runtime or OS Bluetooth stack.
+//!
+//! ## Cargo Features
+//!
+//! - `serde`: enables `Serialize`/`Deserialize` on protocol models and `.jsonl` [`capture`] types.
+//! - `nfc`: enables NFC processor state types and NTAG215/NDEF helpers in [`nfc`].
+//! - `experimental-audio`: enables experimental Pro Controller 2 headset Opus/jack decoders in [`audio`].
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod advertising;
 #[cfg(feature = "experimental-audio")]

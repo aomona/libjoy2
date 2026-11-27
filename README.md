@@ -1,63 +1,77 @@
+**English** | [日本語](README.ja.md)
+
 # `libjoy2`
 
-Nintendo Switch 2 の各種コントローラー（**Joy-Con 2 (L)** / **Joy-Con 2 (R)** / **Pro Controller 2**）と Bluetooth Low Energy (BLE) で通信し、デスクトップ／クリエイティブツール（お絵描き左手デバイス等）やユーティリティ向けに統一された入力イベント・センサーデータ・出力制御を提供するクロスプラットフォーム Rust ライブラリ＆診断 CLI です。
+[![Crates.io](https://img.shields.io/crates/v/libjoy2.svg)](https://crates.io/crates/libjoy2)
+[![Docs.rs](https://docs.rs/libjoy2/badge.svg)](https://docs.rs/libjoy2)
+[![CI](https://github.com/aomona/libjoy2/actions/workflows/ci.yml/badge.svg)](https://github.com/aomona/libjoy2/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/libjoy2.svg)](LICENSE-MIT)
 
-> **免責・商標について**: 本プロジェクトは非公式のオープンソース実装であり、任天堂株式会社とは一切関係ありません。Nintendo Switch・Joy-Con・Pro Controller は任天堂株式会社の商標または登録商標です。
+Cross-platform Rust library and diagnostic CLI for communicating with Nintendo Switch 2 controllers (**Joy-Con 2 (L)**, **Joy-Con 2 (R)**, and **Pro Controller 2**) over Bluetooth Low Energy (BLE), delivering unified input events, sensor streams, and output control for desktop/creative tools (such as left-hand illustration controllers) and utilities.
+
+> **Disclaimer & Trademarks**: This project is an unofficial open-source implementation and is not affiliated with Nintendo Co., Ltd. Nintendo Switch, Joy-Con, and Pro Controller are trademarks or registered trademarks of Nintendo Co., Ltd.
 
 ---
 
-## 機能サマリーとハードウェア検証ステータス
+## Feature Summary & Hardware Verification Status
 
-| 機能カテゴリ | Joy-Con 2 (L) | Joy-Con 2 (R) | Pro Controller 2 | 実装・実機検証ステータス |
+| Feature Category | Joy-Con 2 (L) | Joy-Con 2 (R) | Pro Controller 2 | Implementation & Hardware Verification Status |
 |---|---|---|---|---|
-| **ボタン & 12-bit スティック** (`SL`/`SR`, `C`, `GL`/`GR` 含む) | 対応 | 対応 | 対応 | `[実機検証済み]` |
-| **左手デバイス入力エンジン**（長押し・ダブルタップ・連打・修飾同時押し・ダイヤル回転・縦横持ち・切断フェイルセーフ） | 対応 | 対応 | 対応 | `[実機検証済み / 仮想クロックテスト済み]` |
-| **光学マウスセンサー** (`dx, dy`, 接地/宙浮き判定, 軸ロック, 1D スライダー) | 対応 | 対応 | 非搭載 | `[実機検証済み]` |
-| **6 軸 IMU**（加速度・ジャイロ物理単位、クォータニオン / オイラー角、リセンター、ひねり・シェイク検出） | 対応 | 対応 | 対応 | `[実機検証済み]` |
-| **プレイヤー LED**（点灯・点滅パターン、`0x09 0x91`） | 対応 | 対応 | 対応 | `[実機検証済み]` |
-| **HD 振動 2（プリセット & 連続生 LRA 波形）** | 対応 | 対応 | 対応 | プリセット `0x0A 0x91` `[実機検証済み]` / 連続生 LRA 波形 (`42B` + 自動停止リース API) `[実機検証済み (JC2 L/R 音楽再生確認)]` |
-| **SPI Flash**（デバイス情報・本体/ボタン RGB 色・工場スティック校正読み出し `0x02 0x91`） | 対応 | 対応 | 対応 | `[実機検証済み]` |
-| **複数台同時接続 & L+R 仮想ペア統合** (`ControllerHub`, `PairedJoyCon2`, クロスハンドコード, 片側切断フェイルセーフ) | 対応 | 対応 | 対応 | `[実機検証済み / モック結合テスト済み]` |
-| **即時 BLE 検知接続 & ホストボンディング / ボタン起動再接続 (`0x15`)** | 対応 | 対応 | 対応 | `[実機検証済み]` |
-| **NFC / amiibo (`nfc` feature)** | 非搭載 | 状態監視・汎用フレーム | 状態監視・汎用フレーム | `[プロトコル基盤実装済み / 実機 NFC 読み書きコマンド未確定]` |
-| **3.5mm ヘッドセット音声 (`experimental-audio` feature)** | 非搭載 | 非搭載 | FW 2.0.0+ 入力対応 | **入力 (ジャック判定・48kHz Mono 20ms CBR Opus 録音) `[実機検証済み]`** / **出力側・TRRS 肉声 `[未検証]`** |
+| **Buttons & 12-bit Sticks** (incl. `SL`/`SR`, `C`, `GL`/`GR`) | Supported | Supported | Supported | `[Hardware Verified]` |
+| **Left-hand Input Engine** (hold, double-tap, rapid repeat, modifier chords, stick dial, vertical/horizontal grip, disconnect failsafe) | Supported | Supported | Supported | `[Hardware Verified / Virtual-Clock Tested]` |
+| **Optical Mouse Sensor** (`dx, dy`, surface/lift detection, axis lock, 1D slider) | Supported | Supported | N/A | `[Hardware Verified]` |
+| **6-Axis IMU** (physical accel/gyro units, quaternion / Euler attitude, recenter, twist & shake gestures) | Supported | Supported | Supported | `[Hardware Verified]` |
+| **Player LEDs** (solid & blink patterns, `0x09 0x91`) | Supported | Supported | Supported | `[Hardware Verified]` |
+| **HD Rumble 2 (Presets & Continuous Raw LRA Waveforms)** | Supported | Supported | Supported | Preset `0x0A 0x91` `[Hardware Verified]` / Continuous raw LRA waveform (`42B` + auto-stop lease API) `[Hardware Verified (confirmed audio playback on JC2 L/R)]` |
+| **SPI Flash** (factory device info, shell/button RGB colors, factory stick calibration via `0x02 0x91`) | Supported | Supported | Supported | `[Hardware Verified]` |
+| **Multi-Controller Hub & L+R Virtual Pair** (`ControllerHub`, `PairedJoyCon2`, cross-half chords, single-side disconnect failsafe) | Supported | Supported | Supported | `[Hardware Verified / Mock Integration Tested]` |
+| **Immediate BLE Discovery Connect & Host Bonding / Wake-on-Button Reconnect (`0x15`)** | Supported | Supported | Supported | `[Hardware Verified]` |
+| **NFC / amiibo (`nfc` feature)** | N/A | State monitoring & generic frames | State monitoring & generic frames | `[Protocol Foundation Implemented / Real-device NFC read/write commands TBD]` |
+| **3.5mm Headset Audio (`experimental-audio` feature)** | N/A | N/A | FW 2.0.0+ input | **Input (jack detect & 48kHz Mono 20ms CBR Opus recording) `[Hardware Verified]`** / **Output & TRRS voice `[Unverified]`** |
 
-プロトコルのバイト配列や実機検証チェックリストの詳細は [docs/protocol.md](docs/protocol.md) を参照してください。
+For byte layouts and the full hardware verification checklist, see [docs/protocol.md](docs/protocol.md) (Japanese).
 
 ---
 
-## クレート構成（Cargo Workspace）
+## Workspace Crates
 
-| クレート | パス | 役割 |
+| Crate | Path | Role |
 |---|---|---|
-| `joy2-protocol` | [crates/joy2-protocol](crates/joy2-protocol) | `tokio` / OS BLE 非依存の純粋プロトコル層（UUID・アドバタイズ識別・バイナリデコーダ・コマンドビルダー・SPI/NFC/Opus・`.jsonl` キャプチャ） |
-| `joy2-input` | [crates/joy2-input](crates/joy2-input) | ランタイム非依存の汎用入力処理エンジン（スティック校正・デッドゾーン・ダイヤル・ジェスチャ・コード・光学マウススライダー・IMU 姿勢推定・フェイルセーフ） |
-| `libjoy2` | [crates/libjoy2](crates/libjoy2) | `tokio` 非同期ランタイム、`Transport` トレイト、`btleplug` / `Mock` バックエンド、`Joy2Manager` / `Controller` / `ControllerHub` / `PairedJoyCon2` 公開ファサード |
-| `joy2-cli` | [crates/joy2-cli](crates/joy2-cli) | スキャン・GATT ダンプ・`.jsonl` キャプチャ・ライブモニター・SPI Flash 参照・ペア接続・NFC/Audio プローブ用 CLI |
+| `joy2-protocol` | [crates/joy2-protocol](crates/joy2-protocol) | Pure protocol layer independent of `tokio` and OS BLE stacks (UUIDs, advertising classifier, binary decoders, command builders, SPI/NFC/Opus, `.jsonl` capture) |
+| `joy2-input` | [crates/joy2-input](crates/joy2-input) | Runtime-independent input engine (stick calibration, deadzones, dials, gestures, chords, optical mouse sliders, IMU attitude, failsafe tracker) |
+| `libjoy2` | [crates/libjoy2](crates/libjoy2) | `tokio` async runtime, `Transport` trait, `btleplug` / `Mock` backends, `Joy2Manager` / `Controller` / `ControllerHub` / `PairedJoyCon2` facade |
+| `joy2-cli` | [crates/joy2-cli](crates/joy2-cli) | Diagnostic CLI for scanning, GATT probing, `.jsonl` capture, live monitoring, SPI flash inspection, L+R pairing, and NFC/Audio probing |
 
 ### `libjoy2` Cargo Feature Flags
 
-| Feature | デフォルト | 説明 |
+| Feature | Default | Description |
 |---|---|---|
-| `ble-btleplug` | **有効** | `btleplug` による macOS / Windows / Linux BLE バックエンド |
-| `serde` | 無効 | モデル・設定・プロファイル・キャプチャ型の `Serialize` / `Deserialize` |
-| `mock` | 無効 | `ReplayTransport` / `MultiReplayTransport` を公開テスト API として有効化 |
-| `nfc` | 無効 | NFC プロセッサ状態監視、`Ntag215Image` / `NdefRecord`、`Controller::nfc()` を有効化 |
-| `experimental-audio` | 無効 | Pro Controller 2 ヘッドセットジャック検知・50B×2 Opus 再構成・`Controller::audio()` を有効化 |
+| `ble-btleplug` | **Enabled** | Cross-platform macOS / Windows / Linux BLE backend via `btleplug` |
+| `serde` | Disabled | `Serialize` / `Deserialize` for protocol models, configs, profiles, and `.jsonl` captures |
+| `mock` | Disabled | Exposes `ReplayTransport` / `MultiReplayTransport` as public testing APIs |
+| `nfc` | Disabled | Enables NFC processor state monitoring, `Ntag215Image` / `NdefRecord`, and `Controller::nfc()` |
+| `experimental-audio` | Disabled | Enables Pro Controller 2 headset jack detection, `50B×2` Opus reassembly, and `Controller::audio()` |
 
 ---
 
-## クイックスタート
+## Quick Start
 
-### 依存関係（ローカル／ワークスペース参照例）
+### Dependencies (crates.io)
+
+```bash
+cargo add libjoy2
+cargo add tokio --features full
+```
+
+Or add directly to `Cargo.toml` (you can also depend on `joy2-protocol = "0.1"` or `joy2-input = "0.1"` standalone if you don't need the async BLE layer):
 
 ```toml
 [dependencies]
-libjoy2 = { path = "crates/libjoy2" }
+libjoy2 = "0.1"
 tokio = { version = "1", features = ["full"] }
 ```
 
-### 最小コード例（左手デバイス向けイベント購読）
+### Minimal Example (Left-Hand Creative Device Events)
 
 ```rust
 use libjoy2::{
@@ -96,93 +110,103 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### サンプルプログラムの実行
+### Running Examples
 
 ```bash
-# 実機レスのモックリプレイ動作確認（修飾コード + 切断フェイルセーフ）
+# Hardware-free mock replay example (modifier chords + disconnect failsafe)
 cargo run -p libjoy2 --no-default-features --features mock --example offline_replay
 
-# 実機 1 台で左手デバイス動作確認（シンクロボタン長押し後に実行）
+# Single physical controller example (hold SYNC button first)
 cargo run -p libjoy2 --example left_hand_device
 
-# 実機 Joy-Con 2 (L)+(R) 同時ペア接続サンプル
+# Virtual Joy-Con 2 (L)+(R) paired example
 cargo run -p libjoy2 --example paired_joycon
 ```
 
-### `joy2-cli` 診断ツール
+### `joy2-cli` Diagnostic Tool
 
 ```bash
-# スキャン・GATT プローブ・`.jsonl` 採取
-cargo run -p joy2-cli -- scan
-cargo run -p joy2-cli -- probe --subscribe-all --output captures/trace.jsonl --duration 10
+# Install from crates.io
+cargo install joy2-cli
+```
 
-# 工場出荷デバイス情報・RGB カラー・スティック校正参照
-cargo run -p joy2-cli -- info
+When running directly from this repository, replace `joy2-cli` with `cargo run -p joy2-cli --`.
 
-# ライブモニター（IMU・光学マウス 1D スライダー・工場校正・LED・振動確認）
-cargo run -p joy2-cli -- monitor --factory-cal --sensors --mouse-slider --leds 0x01 --rumble-preset 0x03
+```bash
+# Scan, probe GATT characteristics, and record `.jsonl` captures
+joy2-cli scan
+joy2-cli probe --subscribe-all --output captures/trace.jsonl --duration 10
 
-# 一度だけホスト登録（次回から SYNC 不要・任意のボタン押下で再接続可能）
-cargo run -p joy2-cli -- bond
-cargo run -p joy2-cli -- bond --pair
+# Read factory device info, shell/button RGB colors, and stick calibration
+joy2-cli info
 
-# Joy-Con 2 (L)+(R) ペアモニター（--bond で接続時に自動登録も可能）
-cargo run -p joy2-cli -- pair --sensors --factory-cal --leds 0x01 --double-tap-rumble
+# Live monitor (IMU, optical mouse 1D slider, factory calibration, LEDs, rumble)
+joy2-cli monitor --factory-cal --sensors --mouse-slider --leds 0x01 --rumble-preset 0x03
 
-# Pro Controller 2 ヘッドセット音声 (.opus 録音) / NTAG215 ダンプ解析
-cargo run -p joy2-cli -- audio --record-opus captures/mic.opus --duration 10
-cargo run -p joy2-cli -- nfc --parse-dump path/to/tag.bin
+# One-time host bonding (subsequent reconnects only require pressing any button)
+joy2-cli bond
+joy2-cli bond --pair
+
+# Joy-Con 2 (L)+(R) pair monitor (pass --bond to bond on connect)
+joy2-cli pair --sensors --factory-cal --leds 0x01 --double-tap-rumble
+
+# Pro Controller 2 headset audio (.opus recording) / NTAG215 dump inspection
+joy2-cli audio --record-opus captures/mic.opus --duration 10
+joy2-cli nfc --parse-dump path/to/tag.bin
 ```
 
 ---
 
-## OS 別 Bluetooth セットアップ & 注意点
+## OS Bluetooth Setup & Notes
 
-> **重要（全 OS 共通）: OS の Bluetooth 設定画面で事前にペアリングしないでください。**
-> macOS / Windows のシステム設定から先にペアリングすると、Switch 2 コントローラーの独自 GATT サービス通信が不安定または接続不可になります。初回は **コントローラーのシンクロボタンを長押しして LED が点滅している状態** で `joy2-cli` / `libjoy2` から直接スキャン・接続してください。
+> **Important (All OSes): Do NOT pair the controller in your OS Bluetooth settings beforehand.**
+> Pre-pairing in macOS / Windows system settings can make Switch 2's custom GATT services unstable or unreachable. For the initial connection, hold the controller's **SYNC button until the LEDs blink**, then scan and connect directly with `joy2-cli` / `libjoy2`.
 >
-> **次回から SYNC 長押し不要にするには（ホストボンディング / ボタン押下再接続）:**
-> `cargo run -p joy2-cli -- bond`（ペア L+R は `--pair`）を初回だけ実行すると、コントローラーにこの PC の Bluetooth アドレスが登録され（macOS / Linux / Windows でローカル Bluetooth MAC を自動検出し、`--host-mac` での手動上書きも可）、以降は **A ボタンなど任意のボタンを押すだけ** で再接続待機に入りそのまま繋がります（Switch 2 本体に繋ぎ直した場合は上書きされるため、戻す際に再度 `bond` が必要です）。
+> **Reconnecting without SYNC next time (Host Bonding / Wake-on-Button):**
+> Run `joy2-cli bond` (or `joy2-cli bond --pair` for L+R) once to register this computer's Bluetooth MAC address in controller flash (auto-detected on macOS / Linux / Windows, or overridden with `--host-mac`). Afterward, pressing **any button such as A** puts the controller into wake-reconnect advertising so `libjoy2` / `joy2-cli` reconnects automatically. (Connecting back to a Switch 2 console overwrites the host slot, so re-run `bond` when returning to PC.)
 
 - **macOS**:
-  - 初回実行時に「システム設定 ＞ プライバシーとセキュリティ ＞ Bluetooth」で使用中のターミナルまたは IDE を許可する必要があります。
-  - GUI アプリ (.app バンドル) に組み込む場合は `Info.plist` に `NSBluetoothAlwaysUsageDescription` が必須です。
-  - CoreBluetooth の仕様上、最短 BLE 接続間隔に制限（実測約 30ms 前後）がある場合があります。
+  - Grant Bluetooth permission to your terminal or IDE in **System Settings > Privacy & Security > Bluetooth** on first run.
+  - When bundling inside a GUI `.app`, `NSBluetoothAlwaysUsageDescription` is required in `Info.plist`.
+  - CoreBluetooth enforces a minimum BLE connection interval (around ~30 ms in practice).
 - **Windows 10 / 11**:
-  - WinRT BLE バックエンドを使用します。Bluetooth が有効で、コントローラーが未ペアリングのシンクロ状態であることを確認してください（`joy2-cli bond` / `detect_local_bluetooth_address()` は PowerShell 経由でローカルアダプタの MAC を自動取得します）。
+  - Uses the WinRT BLE backend. Ensure Bluetooth is enabled and the controller is unpaired in SYNC mode (`joy2-cli bond` / `detect_local_bluetooth_address()` queries the local adapter MAC via PowerShell).
 - **Linux**:
-  - ビルド時に BlueZ D-Bus 開発ヘッダ（Debian / Ubuntu 系では `libdbus-1-dev` と `pkg-config`）が必要です。
-  - BlueZ の権限設定および他デーモンとの干渉に注意してください。
+  - Building requires BlueZ D-Bus development headers (`libdbus-1-dev` and `pkg-config` on Debian/Ubuntu).
+  - Ensure BlueZ permissions allow BLE scanning and GATT access without interference from other daemons.
 
 ---
 
-## 開発・テスト用コマンド
+## Development & Verification Commands
 
 ```bash
-# フォーマット・全テスト・feature 組み合わせチェック
+# Format check, test suites, and feature combinations
 cargo fmt --all -- --check
 cargo test --workspace
 cargo test --workspace --all-features
 
-# feature 個別検証・Clippy・Rustdoc
+# Feature matrix, Clippy, Rustdoc, and packaging check
 cargo check -p libjoy2 --no-default-features --all-targets
 cargo check -p libjoy2 --no-default-features --features nfc --all-targets
 cargo check -p libjoy2 --no-default-features --features experimental-audio --all-targets
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo publish --workspace --dry-run
 ```
 
 ---
 
-## ドキュメント
+## Documentation
 
-- 要件定義書: [docs/requirements.md](docs/requirements.md)
-- アーキテクチャ設計書: [docs/architecture.md](docs/architecture.md)
-- BLE GATT プロトコル仕様 & 実機検証チェックリスト: [docs/protocol.md](docs/protocol.md)
+The following architecture and protocol documents are currently written in Japanese:
+
+- Requirements: [docs/requirements.md](docs/requirements.md)
+- Architecture: [docs/architecture.md](docs/architecture.md)
+- BLE GATT Protocol & Verification Checklist: [docs/protocol.md](docs/protocol.md)
 
 ---
 
-## ライセンス
+## License
 
 Dual-licensed under either of:
 
