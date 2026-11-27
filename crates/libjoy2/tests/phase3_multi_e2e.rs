@@ -9,11 +9,12 @@ use joy2_protocol::{
 use libjoy2::transport::mock::{MultiReplayTransport, ReplayTransport};
 use libjoy2::{
     Button, Buttons, ChordMode, ChordRule, ConnectionState, ControllerConfig, ControllerEvent,
-    ControllerHub, DeviceId, DeviceKind, Direction8, HapticPattern, HapticPreset, HubEvent,
-    InputEvent, Joy2Manager, PairConnectionState, PairSide, PairedConfig, PairedEvent,
-    PairedJoyCon2, PlayerLedMask, ScanFilter, StickCalibration, StickSide,
+    ControllerHub, DeviceId, DeviceKind, Direction8, HapticPattern, HapticPreset, HotplugConfig,
+    HotplugEvent, HubEvent, InputEvent, Joy2Manager, PairConnectionState, PairSide, PairedConfig,
+    PairedEvent, PairedJoyCon2, PlayerLedMask, ScanFilter, StickCalibration, StickSide,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn decode_hex(s: &str) -> Vec<u8> {
@@ -901,4 +902,86 @@ async fn controller_hd_rumble_tone_auto_inits_and_auto_stops_on_lease_expiry() {
         after_writes.last().unwrap()[1] & 0xF0,
         libjoy2::HD_RUMBLE2_OPCODE_STOP
     );
+}
+
+#[tokio::test]
+async fn hotplug_watcher_auto_connects_deduplicates_and_rejoins_after_disconnect() {
+    let left_transport = ReplayTransport::from_records(
+        "jc2l-hotplug",
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Left,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_L,
+            &jc2l_packet(1, 0x00, [0x00, 0x08, 0x80]),
+            None,
+        )],
+    )
+    .with_discover_delay(Duration::from_millis(10))
+    .with_keep_open(true);
+
+    let right_transport = ReplayTransport::from_records(
+        "jc2r-hotplug",
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Right,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_R,
+            &jc2r_packet(1, 0x00, [0x00, 0x08, 0x80]),
+            None,
+        )],
+    )
+    .with_discover_delay(Duration::from_millis(40))
+    .with_keep_open(true);
+
+    let multi = MultiReplayTransport::new([left_transport, right_transport]);
+    let manager =
+        Arc::new(Joy2Manager::with_transport(multi).with_min_connect_cooldown(Duration::ZERO));
+
+    let (watcher, mut hotplug_rx) = manager.watch_hotplug(
+        HotplugConfig::new()
+            .with_scan_window(Duration::from_millis(120))
+            .with_idle_pause(Duration::from_millis(25)),
+    );
+
+    let mut hub = ControllerHub::new();
+    let mut joined: Vec<DeviceId> = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while joined.len() < 2 {
+            let ev = hotplug_rx.recv().await.expect("hotplug stream open");
+            if let Some(id) = hub.attach_hotplug(ev) {
+                joined.push(id);
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for two controllers to hotplug");
+    assert_eq!(hub.len(), 2);
+
+    // Must not emit duplicate connection events while both remain connected.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(hotplug_rx.try_recv().is_err());
+
+    // Disconnect left controller and verify it automatically rejoins on next scan tick.
+    let left_id = DeviceId("jc2l-hotplug".into());
+    hub.sleep_and_disconnect(&left_id).await.unwrap();
+    assert_eq!(hub.len(), 1);
+
+    let rejoined_ev = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match hotplug_rx.recv().await {
+                Some(ev @ HotplugEvent::Connected { .. }) => break ev,
+                Some(_) => continue,
+                None => panic!("hotplug channel closed unexpectedly"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for controller to rejoin after disconnect");
+    let attached_id = hub.attach_hotplug(rejoined_ev).unwrap();
+    assert_eq!(attached_id, left_id);
+    assert_eq!(hub.len(), 2);
+
+    hub.sleep_all().await;
+    watcher.stop().await;
 }

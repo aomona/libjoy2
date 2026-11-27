@@ -1,13 +1,18 @@
-//! Multi-controller connection hub aggregating events and lifecycles across multiple devices.
+//! Multi-controller connection hub and hotplug watcher aggregating events across devices.
 
-use crate::controller::{Controller, ControllerConfig, ControllerEvent, ControllerSnapshot};
+use crate::controller::{
+    ConnectionState, Controller, ControllerConfig, ControllerEvent, ControllerSnapshot,
+};
 use crate::error::Joy2Error;
 use crate::manager::Joy2Manager;
-use crate::transport::{DeviceId, Transport};
-use joy2_protocol::DeviceKind;
-use std::collections::HashMap;
+use crate::transport::{DeviceId, DiscoveredDevice, ScanFilter, Transport};
+use futures::StreamExt;
+use joy2_protocol::{AdvertisementMode, BtAddress, DeviceKind};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -103,6 +108,17 @@ impl ControllerHub {
             },
         );
         id
+    }
+
+    /// Attaches the controller from a [`HotplugEvent::Connected`] into this hub, returning its
+    /// [`DeviceId`], or returns `None` for non-connection events.
+    pub fn attach_hotplug(&mut self, event: HotplugEvent) -> Option<DeviceId> {
+        match event {
+            HotplugEvent::Connected {
+                controller, events, ..
+            } => Some(self.attach(controller, events)),
+            HotplugEvent::ConnectFailed { .. } => None,
+        }
     }
 
     /// Connects to `id` through `manager`, attaches the resulting controller, and returns its handle.
@@ -227,4 +243,301 @@ async fn disconnect_entry(
         entry.forward_task.abort();
     }
     res
+}
+
+/// Configuration for [`HotplugWatcher`], which continuously detects newly powered or button-woken
+/// Switch 2 controllers and joins them into an application session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HotplugConfig {
+    pub filter: ScanFilter,
+    pub scan_window: Duration,
+    pub idle_pause: Duration,
+    pub controller_config: ControllerConfig,
+    pub max_controllers: Option<usize>,
+    pub auto_bond_host: Option<BtAddress>,
+}
+
+impl Default for HotplugConfig {
+    fn default() -> Self {
+        Self {
+            filter: ScanFilter::default(),
+            scan_window: Duration::from_secs(5),
+            idle_pause: Duration::from_millis(250),
+            controller_config: ControllerConfig::default(),
+            max_controllers: None,
+            auto_bond_host: None,
+        }
+    }
+}
+
+impl HotplugConfig {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_filter(mut self, filter: ScanFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_scan_window(mut self, window: Duration) -> Self {
+        self.scan_window = window;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_idle_pause(mut self, pause: Duration) -> Self {
+        self.idle_pause = pause;
+        self
+    }
+
+    #[must_use]
+    pub fn with_controller_config(mut self, config: ControllerConfig) -> Self {
+        self.controller_config = config;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_controllers(mut self, max: Option<usize>) -> Self {
+        self.max_controllers = max;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_auto_bond_host(mut self, host: Option<BtAddress>) -> Self {
+        self.auto_bond_host = host;
+        self
+    }
+}
+
+/// Event yielded by [`HotplugWatcher`] when a controller joins or fails to connect.
+#[non_exhaustive]
+pub enum HotplugEvent {
+    Connected {
+        device: DiscoveredDevice,
+        controller: Controller,
+        events: broadcast::Receiver<ControllerEvent>,
+    },
+    ConnectFailed {
+        device: DiscoveredDevice,
+        error: String,
+    },
+}
+
+impl fmt::Debug for HotplugEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connected { device, .. } => f
+                .debug_struct("HotplugEvent::Connected")
+                .field("id", &device.id)
+                .field("kind", &device.kind)
+                .finish(),
+            Self::ConnectFailed { device, error } => f
+                .debug_struct("HotplugEvent::ConnectFailed")
+                .field("id", &device.id)
+                .field("kind", &device.kind)
+                .field("error", error)
+                .finish(),
+        }
+    }
+}
+
+/// Background scanner that automatically connects newly discovered Switch 2 controllers and
+/// allows disconnected controllers to rejoin upon subsequent button-wake advertisements.
+pub struct HotplugWatcher {
+    stop_tx: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl HotplugWatcher {
+    /// Spawns a [`HotplugWatcher`] backed by `manager` and returns `(watcher, events)`.
+    #[must_use]
+    pub fn spawn<T: Transport>(
+        manager: Arc<Joy2Manager<T>>,
+        config: HotplugConfig,
+    ) -> (Self, mpsc::Receiver<HotplugEvent>) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (event_tx, event_rx) = mpsc::channel(32);
+        let task = tokio::spawn(run_hotplug_loop(manager, config, stop_rx, event_tx));
+        (
+            Self {
+                stop_tx: Some(stop_tx),
+                task: Some(task),
+            },
+            event_rx,
+        )
+    }
+
+    /// Signals the watcher to stop scanning and waits for the background task to exit.
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for HotplugWatcher {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn wait_or_stop(stop_rx: &mut watch::Receiver<bool>, duration: Duration) -> bool {
+    if *stop_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = stop_rx.changed() => true,
+        () = tokio::time::sleep(duration) => *stop_rx.borrow(),
+    }
+}
+
+async fn run_hotplug_loop<T: Transport>(
+    manager: Arc<Joy2Manager<T>>,
+    config: HotplugConfig,
+    mut stop_rx: watch::Receiver<bool>,
+    event_tx: mpsc::Sender<HotplugEvent>,
+) {
+    let active_ids: Arc<StdMutex<HashSet<DeviceId>>> = Arc::new(StdMutex::new(HashSet::new()));
+
+    while !*stop_rx.borrow() {
+        if let Some(max) = config.max_controllers
+            && active_ids.lock().expect("active_ids mutex poisoned").len() >= max
+        {
+            if wait_or_stop(&mut stop_rx, config.idle_pause).await {
+                break;
+            }
+            continue;
+        }
+
+        let mut stream = match manager
+            .scan_stream(config.filter.clone(), config.scan_window)
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                warn!("hotplug scan_stream failed: {err}");
+                if wait_or_stop(&mut stop_rx, config.idle_pause).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let mut candidate: Option<DiscoveredDevice> = None;
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    drop(stream);
+                    let _ = manager.stop_scan().await;
+                    return;
+                }
+                maybe_dev = stream.next() => {
+                    let Some(dev) = maybe_dev else {
+                        break;
+                    };
+                    let already_active = active_ids
+                        .lock()
+                        .expect("active_ids mutex poisoned")
+                        .contains(&dev.id);
+                    if !already_active {
+                        candidate = Some(dev);
+                        break;
+                    }
+                }
+            }
+        }
+        drop(stream);
+        let _ = manager.stop_scan().await;
+
+        let Some(dev) = candidate else {
+            if wait_or_stop(&mut stop_rx, config.idle_pause).await {
+                break;
+            }
+            continue;
+        };
+
+        if let Some(max) = config.max_controllers
+            && active_ids.lock().expect("active_ids mutex poisoned").len() >= max
+        {
+            continue;
+        }
+
+        match manager
+            .connect_with_events(&dev.id, config.controller_config.clone())
+            .await
+        {
+            Ok((controller, events)) => {
+                if let Some(host) = config.auto_bond_host {
+                    let already_bonded = matches!(
+                        dev.advertisement_mode(),
+                        AdvertisementMode::Reconnect { target_host, .. } if target_host == host
+                    );
+                    if !already_bonded && let Err(err) = controller.bond_to_host(host).await {
+                        warn!(id = %dev.id, "hotplug auto_bond_host failed: {err}");
+                    }
+                }
+
+                {
+                    active_ids
+                        .lock()
+                        .expect("active_ids mutex poisoned")
+                        .insert(dev.id.clone());
+                }
+
+                let active_clone = Arc::clone(&active_ids);
+                let cleanup_id = dev.id.clone();
+                let mut snap_rx = controller.subscribe_snapshot();
+                tokio::spawn(async move {
+                    while snap_rx.borrow().connection_state != ConnectionState::Disconnected {
+                        if snap_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    active_clone
+                        .lock()
+                        .expect("active_ids mutex poisoned")
+                        .remove(&cleanup_id);
+                });
+
+                if event_tx
+                    .send(HotplugEvent::Connected {
+                        device: dev,
+                        controller,
+                        events,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(err) => {
+                if event_tx
+                    .send(HotplugEvent::ConnectFailed {
+                        device: dev,
+                        error: err.to_string(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if wait_or_stop(&mut stop_rx, config.idle_pause).await {
+                    break;
+                }
+            }
+        }
+    }
 }

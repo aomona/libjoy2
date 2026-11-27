@@ -2,6 +2,7 @@
 
 use crate::controller::{Controller, ControllerConfig, ControllerEvent, ReconnectFn};
 use crate::error::Joy2Error;
+use crate::hub::{HotplugConfig, HotplugEvent, HotplugWatcher};
 #[cfg(feature = "ble-btleplug")]
 use crate::transport::btleplug::BtleplugTransport;
 use crate::transport::{
@@ -17,7 +18,7 @@ use joy2_protocol::uuid::{
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use uuid::Uuid;
 
 const DEFAULT_CONNECT_COOLDOWN: Duration = Duration::from_millis(1_000);
@@ -65,6 +66,16 @@ impl<T: Transport> Joy2Manager<T> {
     pub fn with_min_connect_cooldown(mut self, cooldown: Duration) -> Self {
         self.min_connect_cooldown = cooldown;
         self
+    }
+
+    /// Starts a background [`HotplugWatcher`] scanning continuously for newly connected or
+    /// button-woken Switch 2 controllers.
+    #[must_use]
+    pub fn watch_hotplug(
+        self: &Arc<Self>,
+        config: HotplugConfig,
+    ) -> (HotplugWatcher, mpsc::Receiver<HotplugEvent>) {
+        HotplugWatcher::spawn(Arc::clone(self), config)
     }
 
     /// Scans for Switch 2 controller candidates for `timeout`.

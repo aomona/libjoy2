@@ -21,7 +21,7 @@ pub use controller::{
     FactoryStickCalibrations, HapticPattern, HapticSafetyConfig, PlayerLedPattern, ReconnectPolicy,
 };
 pub use error::Joy2Error;
-pub use hub::{ControllerHub, HubEvent};
+pub use hub::{ControllerHub, HotplugConfig, HotplugEvent, HotplugWatcher, HubEvent};
 pub use joy2_input::{
     self, Button, ButtonGestureEvent, ButtonGestureKind, Buttons, Capabilities, ChordEvent,
     ChordMode, ChordRule, DEFAULT_MOUSE_LIFT_THRESHOLD, DeadzoneConfig, DecodedInputReport,
