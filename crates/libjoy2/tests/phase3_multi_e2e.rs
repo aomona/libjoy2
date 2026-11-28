@@ -10,8 +10,9 @@ use libjoy2::transport::mock::{MultiReplayTransport, ReplayTransport};
 use libjoy2::{
     Button, Buttons, ChordMode, ChordRule, ConnectionState, ControllerConfig, ControllerEvent,
     ControllerHub, DeviceId, DeviceKind, Direction8, HapticPattern, HapticPreset, HotplugConfig,
-    HotplugEvent, HubEvent, InputEvent, Joy2Manager, PairConnectionState, PairSide, PairedConfig,
-    PairedEvent, PairedJoyCon2, PlayerLedMask, ScanFilter, StickCalibration, StickSide,
+    HotplugEvent, HubEvent, InputEvent, Joy2Error, Joy2Manager, PairConnectionState, PairSide,
+    PairedConfig, PairedEvent, PairedJoyCon2, PlayerLedMask, PlayerLedPattern, ReconnectPolicy,
+    ScanFilter, StickCalibration, StickSide,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -986,4 +987,295 @@ async fn hotplug_watcher_auto_connects_deduplicates_and_rejoins_after_disconnect
 
     hub.sleep_all().await;
     watcher.stop().await;
+}
+
+fn held_zl_transport(id: &str) -> ReplayTransport {
+    let held_zl = jc2l_packet(1, 0x20, [0x00, 0x08, 0xd0]);
+    ReplayTransport::from_records(
+        id,
+        vec![CaptureRecord::new(
+            1_000,
+            DeviceKind::JoyCon2Left,
+            CaptureDirection::Rx,
+            INPUT_JOYCON2_L,
+            &held_zl,
+            None,
+        )],
+    )
+    .with_keep_open(true)
+}
+
+async fn wait_for_zl_pressed(
+    controller: &libjoy2::Controller,
+    events: &mut tokio::sync::broadcast::Receiver<ControllerEvent>,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !controller.snapshot().input.buttons.contains(Buttons::ZL) {
+            let _ = events.recv().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for ZL press in snapshot");
+}
+
+async fn wait_for_failsafe_and_disconnected(
+    controller: &libjoy2::Controller,
+    events: &mut tokio::sync::broadcast::Receiver<ControllerEvent>,
+    timeout: Duration,
+) {
+    let mut saw_failsafe = false;
+    let mut saw_disconnected = false;
+    tokio::time::timeout(timeout, async {
+        while !(saw_failsafe && saw_disconnected) {
+            match events.recv().await {
+                Ok(ControllerEvent::Input(InputEvent::FailsafeReset {
+                    released_buttons, ..
+                })) if released_buttons == Buttons::ZL => {
+                    saw_failsafe = true;
+                }
+                Ok(ControllerEvent::ConnectionStateChanged {
+                    to: ConnectionState::Disconnected,
+                    ..
+                }) => {
+                    saw_disconnected = true;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for FailsafeReset + Disconnected");
+
+    assert!(saw_failsafe, "expected FailsafeReset with ZL");
+    assert!(saw_disconnected, "expected Disconnected state transition");
+    let snap = controller.snapshot();
+    assert_eq!(snap.connection_state, ConnectionState::Disconnected);
+    assert_eq!(snap.input.buttons, Buttons::empty());
+}
+
+#[tokio::test]
+async fn keepalive_led_write_disconnect_emits_failsafe_and_disconnects() {
+    let transport = held_zl_transport("jc2l-keepalive-drop");
+    let manager = Joy2Manager::with_transport(transport.clone());
+
+    let cfg = ControllerConfig::default()
+        .with_keepalive(PlayerLedMask::LED_1, Duration::from_secs(1))
+        .with_command_write_pacing(Duration::ZERO);
+
+    let (_, controller, mut events) = manager
+        .connect_first(ScanFilter::default(), Duration::from_secs(1), cfg)
+        .await
+        .unwrap();
+
+    // Do not issue a GATT write here so `last_cmd_write_at` stays at startup
+    // and the 1s keepalive timer is not skipped.
+    wait_for_zl_pressed(&controller, &mut events).await;
+    transport.set_write_disconnected(true);
+
+    wait_for_failsafe_and_disconnected(&controller, &mut events, Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn keepalive_led_write_disconnect_triggers_failsafe_and_reconnect() {
+    let transport = held_zl_transport("jc2l-keepalive-reconnect");
+    let manager =
+        Joy2Manager::with_transport(transport.clone()).with_min_connect_cooldown(Duration::ZERO);
+
+    let mut policy = ReconnectPolicy::auto();
+    policy.initial_delay = Duration::from_millis(20);
+    policy.max_delay = Duration::from_millis(40);
+    policy.min_cooldown = Duration::from_millis(20);
+    policy.scan_before_connect = false;
+
+    let cfg = ControllerConfig::default()
+        .with_reconnect_policy(policy)
+        .with_keepalive(PlayerLedMask::LED_1, Duration::from_secs(1))
+        .with_command_write_pacing(Duration::ZERO);
+
+    let (_, controller, mut events) = manager
+        .connect_first(ScanFilter::default(), Duration::from_secs(1), cfg)
+        .await
+        .unwrap();
+
+    wait_for_zl_pressed(&controller, &mut events).await;
+    let initial_led_writes = transport
+        .recorded_writes()
+        .iter()
+        .filter(|w| w.characteristic == COMMAND_WRITE && w.data.first() == Some(&0x09))
+        .count();
+    assert_eq!(initial_led_writes, 1);
+
+    transport.set_write_disconnected(true);
+
+    let mut saw_failsafe = false;
+    let mut saw_reconnecting = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !(saw_failsafe && saw_reconnecting) {
+            match events.recv().await {
+                Ok(ControllerEvent::Input(InputEvent::FailsafeReset {
+                    released_buttons, ..
+                })) if released_buttons == Buttons::ZL => {
+                    saw_failsafe = true;
+                }
+                Ok(ControllerEvent::ConnectionStateChanged {
+                    to: ConnectionState::CooldownWait | ConnectionState::Reconnecting,
+                    ..
+                }) => {
+                    saw_reconnecting = true;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for FailsafeReset + Reconnecting");
+
+    transport.set_write_disconnected(false);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match events.recv().await {
+                Ok(ControllerEvent::ConnectionStateChanged {
+                    to: ConnectionState::Connected,
+                    ..
+                }) => break,
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("event channel closed unexpectedly")
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for reconnect after keepalive write disconnect");
+
+    let total_led_writes = transport
+        .recorded_writes()
+        .iter()
+        .filter(|w| w.characteristic == COMMAND_WRITE && w.data.first() == Some(&0x09))
+        .count();
+    assert!(
+        total_led_writes >= 2,
+        "expected LED write to be re-applied after reconnect, got {total_led_writes}"
+    );
+
+    controller.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_haptic_write_disconnect_emits_failsafe_and_disconnects() {
+    let transport = held_zl_transport("jc2l-haptic-drop");
+    let manager = Joy2Manager::with_transport(transport.clone());
+
+    let cfg = ControllerConfig::default().with_command_write_pacing(Duration::ZERO);
+    let (_, controller, mut events) = manager
+        .connect_first(ScanFilter::default(), Duration::from_secs(1), cfg)
+        .await
+        .unwrap();
+
+    wait_for_zl_pressed(&controller, &mut events).await;
+
+    controller
+        .play_haptic_pattern(HapticPattern::DoubleTap {
+            preset: HapticPreset::Connect,
+            gap: Duration::from_millis(60),
+        })
+        .await
+        .unwrap();
+    transport.set_write_disconnected(true);
+
+    wait_for_failsafe_and_disconnected(&controller, &mut events, Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn scheduled_hd_rumble_tick_disconnect_emits_failsafe_and_disconnects() {
+    let transport = held_zl_transport("jc2l-rumble-drop");
+    let manager = Joy2Manager::with_transport(transport.clone());
+
+    let cfg = ControllerConfig::default().with_command_write_pacing(Duration::ZERO);
+    let (_, controller, mut events) = manager
+        .connect_first(ScanFilter::default(), Duration::from_secs(1), cfg)
+        .await
+        .unwrap();
+
+    wait_for_zl_pressed(&controller, &mut events).await;
+
+    controller
+        .play_hd_rumble_tone(
+            HdRumble2Actuator::single(440.0, 0.5),
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+    transport.set_write_disconnected(true);
+
+    wait_for_failsafe_and_disconnected(&controller, &mut events, Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn user_command_write_disconnect_returns_err_and_triggers_failsafe() {
+    let transport = held_zl_transport("jc2l-cmd-drop");
+    let manager = Joy2Manager::with_transport(transport.clone());
+
+    let cfg = ControllerConfig::default().with_command_write_pacing(Duration::ZERO);
+    let (_, controller, mut events) = manager
+        .connect_first(ScanFilter::default(), Duration::from_secs(1), cfg)
+        .await
+        .unwrap();
+
+    wait_for_zl_pressed(&controller, &mut events).await;
+    transport.set_write_disconnected(true);
+
+    let err = controller.set_player_leds(0x01).await.unwrap_err();
+    assert!(
+        matches!(&err, Joy2Error::Disconnected(msg) if msg.contains("replay connection closed")),
+        "expected Disconnected error from caller reply, got {err:?}"
+    );
+
+    wait_for_failsafe_and_disconnected(&controller, &mut events, Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn initial_led_write_disconnect_transitions_immediately_to_disconnected() {
+    let transport = held_zl_transport("jc2l-initial-led-drop");
+    transport.set_write_disconnected(true);
+
+    let manager = Joy2Manager::with_transport(transport);
+    let cfg = ControllerConfig::default()
+        .with_initial_led_pattern(Some(PlayerLedPattern::Solid(PlayerLedMask::LED_1)))
+        .with_command_write_pacing(Duration::ZERO);
+
+    let (_, controller, mut events) = manager
+        .connect_first(ScanFilter::default(), Duration::from_secs(1), cfg)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if controller.snapshot().connection_state == ConnectionState::Disconnected {
+                break;
+            }
+            match events.recv().await {
+                Ok(ControllerEvent::ConnectionStateChanged {
+                    to: ConnectionState::Disconnected,
+                    ..
+                }) => break,
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for immediate disconnect after initial LED write failure");
+
+    assert_eq!(
+        controller.snapshot().connection_state,
+        ConnectionState::Disconnected
+    );
 }

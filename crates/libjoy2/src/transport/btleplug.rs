@@ -496,6 +496,8 @@ impl BleConnection for BtleplugConnection {
             payload: notif.value,
         });
         let link_events = events.map(map_central_event);
+        let peripherals = Arc::clone(&self.peripherals);
+        let evicted_id = self.peripheral.id().to_string();
 
         Ok(build_notification_stream(
             is_connected,
@@ -503,6 +505,9 @@ impl BleConnection for BtleplugConnection {
             self.peripheral.id(),
             mapped_notifs,
             link_events,
+            move || {
+                evict_cached_peripheral(&peripherals, &evicted_id);
+            },
         ))
     }
 
@@ -521,8 +526,36 @@ impl BleConnection for BtleplugConnection {
             WriteMode::WithResponse => WriteType::WithResponse,
             WriteMode::WithoutResponse => WriteType::WithoutResponse,
         };
+        if let Err(err) = self.peripheral.write(ch, data, write_type).await {
+            let raw_msg = err.to_string();
+            let mapped = map_btleplug_err(err);
+            let result_err = if matches!(mapped, Joy2Error::Disconnected(_)) {
+                mapped
+            } else {
+                match self.peripheral.is_connected().await {
+                    Ok(false) => Joy2Error::Disconnected(raw_msg),
+                    Err(conn_err) => {
+                        let conn_mapped = map_btleplug_err(conn_err);
+                        if matches!(conn_mapped, Joy2Error::Disconnected(_)) {
+                            conn_mapped
+                        } else {
+                            mapped
+                        }
+                    }
+                    Ok(true) => mapped,
+                }
+            };
+            if matches!(result_err, Joy2Error::Disconnected(_)) {
+                evict_cached_peripheral(&self.peripherals, &self.peripheral.id().to_string());
+            }
+            return Err(result_err);
+        }
+        Ok(())
+    }
+
+    async fn is_connected(&self) -> Result<bool, Joy2Error> {
         self.peripheral
-            .write(ch, data, write_type)
+            .is_connected()
             .await
             .map_err(map_btleplug_err)
     }
@@ -647,17 +680,47 @@ fn map_char_props(flags: CharPropFlags) -> CharProperties {
     out
 }
 
+fn is_disconnect_error_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "not connected",
+        "disconnected",
+        "peripheral no longer available",
+        "peripheral not found",
+        "unreachable",
+        "object has been closed",
+        "unknownobject",
+        "no such object",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn map_btleplug_err(err: btleplug::Error) -> Joy2Error {
     match err {
         btleplug::Error::PermissionDenied => Joy2Error::PermissionDenied,
         btleplug::Error::NoAdapterAvailable => Joy2Error::AdapterUnavailable,
         btleplug::Error::DeviceNotFound => Joy2Error::DeviceNotFound("unknown".into()),
         btleplug::Error::NotConnected => Joy2Error::Disconnected("not connected".into()),
+        btleplug::Error::RuntimeError(msg) => {
+            if is_disconnect_error_message(&msg) {
+                Joy2Error::Disconnected(msg)
+            } else {
+                Joy2Error::Transport(format!("Runtime Error: {msg}"))
+            }
+        }
+        btleplug::Error::Other(err) => {
+            let msg = err.to_string();
+            if is_disconnect_error_message(&msg) {
+                Joy2Error::Disconnected(msg)
+            } else {
+                Joy2Error::Transport(msg)
+            }
+        }
         other => Joy2Error::Transport(other.to_string()),
     }
 }
 
-<<<<<<< HEAD
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LinkEvent<Id> {
     DeviceDisconnected(Id),
@@ -680,17 +743,19 @@ fn is_link_already_down<E1, E2>(
     !matches!(is_connected, Ok(true)) || matches!(adapter_state, Ok(CentralState::PoweredOff))
 }
 
-fn build_notification_stream<Id, NS, ES, E1, E2>(
+fn build_notification_stream<Id, NS, ES, E1, E2, F>(
     is_connected: Result<bool, E1>,
     adapter_state: Result<CentralState, E2>,
     target_id: Id,
     notif_stream: NS,
     link_events: ES,
+    on_disconnect: F,
 ) -> NotificationStream
 where
     Id: PartialEq + Send + 'static,
     NS: Stream<Item = NotificationPacket> + Send + 'static,
     ES: Stream<Item = LinkEvent<Id>> + Send + 'static,
+    F: FnOnce() + Send + 'static,
 {
     if is_link_already_down(&is_connected, &adapter_state) {
         debug!(
@@ -698,23 +763,27 @@ where
             powered_off = matches!(adapter_state, Ok(CentralState::PoweredOff)),
             "BLE link already down before watching notifications; returning empty stream"
         );
+        on_disconnect();
         return Box::pin(futures::stream::empty());
     }
-    watch_notifications_with_link_events(target_id, notif_stream, link_events)
+    watch_notifications_with_link_events(target_id, notif_stream, link_events, on_disconnect)
 }
 
-fn watch_notifications_with_link_events<Id, NS, ES>(
+fn watch_notifications_with_link_events<Id, NS, ES, F>(
     target_id: Id,
     notif_stream: NS,
     link_events: ES,
+    on_disconnect: F,
 ) -> NotificationStream
 where
     Id: PartialEq + Send + 'static,
     NS: Stream<Item = NotificationPacket> + Send + 'static,
     ES: Stream<Item = LinkEvent<Id>> + Send + 'static,
+    F: FnOnce() + Send + 'static,
 {
     let (disconnect_tx, disconnect_rx) = oneshot::channel::<()>();
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let mut on_disconnect = Some(on_disconnect);
 
     // Continuously drain adapter events in a lightweight background task so btleplug's
     // 16-slot broadcast::channel in AdapterManager does not lag while the actor is busy
@@ -728,17 +797,26 @@ where
                     match maybe_ev {
                         Some(LinkEvent::DeviceDisconnected(id)) if id == target_id => {
                             debug!("BLE peripheral disconnected; terminating notification stream");
+                            if let Some(cb) = on_disconnect.take() {
+                                cb();
+                            }
                             let _ = disconnect_tx.send(());
                             break;
                         }
                         Some(LinkEvent::AdapterPoweredOff) => {
                             debug!("BLE adapter powered off; terminating notification stream");
+                            if let Some(cb) = on_disconnect.take() {
+                                cb();
+                            }
                             let _ = disconnect_tx.send(());
                             break;
                         }
                         Some(LinkEvent::DeviceDisconnected(_) | LinkEvent::Other) => {}
                         None => {
                             debug!("BLE adapter event stream closed; terminating notification stream");
+                            if let Some(cb) = on_disconnect.take() {
+                                cb();
+                            }
                             let _ = disconnect_tx.send(());
                             break;
                         }
@@ -1393,6 +1471,7 @@ mod tests {
             1u64,
             unbounded_stream(notif_rx),
             unbounded_stream(event_rx),
+            || {},
         );
 
         let pkt1 = test_packet(1);
@@ -1430,10 +1509,15 @@ mod tests {
     #[tokio::test]
     async fn device_disconnected_for_target_terminates_pending_notifications() {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let evicted = Arc::new(AtomicBool::new(false));
+        let evicted_cb = Arc::clone(&evicted);
         let mut stream = watch_notifications_with_link_events(
             42u64,
             futures::stream::pending::<NotificationPacket>(),
             unbounded_stream(event_rx),
+            move || {
+                evicted_cb.store(true, Ordering::SeqCst);
+            },
         );
 
         let next_task = tokio::spawn(async move { stream.next().await });
@@ -1445,6 +1529,7 @@ mod tests {
             .expect("stream.next() should wake on target disconnect")
             .unwrap();
         assert_eq!(res, None);
+        assert!(evicted.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1454,6 +1539,7 @@ mod tests {
             42u64,
             futures::stream::pending::<NotificationPacket>(),
             unbounded_stream(event_rx),
+            || {},
         );
 
         let next_task = tokio::spawn(async move { stream.next().await });
@@ -1474,6 +1560,7 @@ mod tests {
             42u64,
             futures::stream::pending::<NotificationPacket>(),
             unbounded_stream(event_rx),
+            || {},
         );
 
         let next_task = tokio::spawn(async move { stream.next().await });
@@ -1499,13 +1586,19 @@ mod tests {
 
         for (is_connected, adapter_state) in down_cases {
             let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
             let mut stream = build_notification_stream(
                 is_connected,
                 adapter_state,
                 1u64,
                 futures::stream::iter([pkt.clone()]),
                 unbounded_stream(event_rx),
+                move || {
+                    evicted_cb.store(true, Ordering::SeqCst);
+                },
             );
+            assert!(evicted.load(Ordering::SeqCst));
             assert!(event_tx.is_closed());
             assert_eq!(
                 tokio::time::timeout(TEST_TIMEOUT, stream.next())
@@ -1518,13 +1611,19 @@ mod tests {
         let live_states: [Result<CentralState, ()>; 2] = [Ok(CentralState::Unknown), Err(())];
         for adapter_state in live_states {
             let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
             let mut stream = build_notification_stream(
                 Ok::<bool, ()>(true),
                 adapter_state,
                 1u64,
                 futures::stream::iter([pkt.clone()]),
                 unbounded_stream(event_rx),
+                move || {
+                    evicted_cb.store(true, Ordering::SeqCst);
+                },
             );
+            assert!(!evicted.load(Ordering::SeqCst));
             assert!(!event_tx.is_closed());
             assert_eq!(
                 tokio::time::timeout(TEST_TIMEOUT, stream.next())
@@ -1546,6 +1645,7 @@ mod tests {
             1u64,
             futures::stream::pending::<NotificationPacket>(),
             unbounded_stream(event_rx),
+            || {},
         );
 
         assert!(!event_tx.is_closed());
@@ -1560,6 +1660,7 @@ mod tests {
             1u64,
             unbounded_stream(notif_rx),
             unbounded_stream(event_rx2),
+            || {},
         );
 
         drop(notif_tx);
@@ -1591,6 +1692,7 @@ mod tests {
             7u64,
             futures::stream::pending::<NotificationPacket>(),
             event_stream,
+            || {},
         );
 
         // Send more than the 16-slot buffer before polling NotificationStream at all.
@@ -1788,5 +1890,86 @@ mod tests {
         let guard = cache.lock().expect("cache mutex poisoned");
         assert!(guard.contains_key("dev-keep"));
         assert!(!guard.contains_key("dev-drop"));
+    }
+
+    #[test]
+    fn maps_explicit_not_connected_and_backend_disconnect_messages() {
+        assert!(matches!(
+            map_btleplug_err(btleplug::Error::NotConnected),
+            Joy2Error::Disconnected(_)
+        ));
+
+        for msg in [
+            "Peripheral not found",
+            "PERIPHERAL NO LONGER AVAILABLE",
+            "org.freedesktop.DBus.Error.UnknownObject: Method \"WriteValue\" with signature \"aya{sv}\" on interface \"org.bluez.GattCharacteristic1\" doesn't exist",
+            "No such object '/org/bluez/hci0/dev_AA_BB/service0010/char0011'",
+            "The device is unreachable",
+            "The object has been closed",
+            "Device not connected",
+            "Peer Disconnected from host",
+        ] {
+            assert!(
+                matches!(
+                    map_btleplug_err(btleplug::Error::RuntimeError(msg.into())),
+                    Joy2Error::Disconnected(_)
+                ),
+                "expected RuntimeError({msg:?}) to map to Disconnected"
+            );
+            assert!(
+                matches!(
+                    map_btleplug_err(btleplug::Error::Other(Box::new(std::io::Error::other(msg)))),
+                    Joy2Error::Disconnected(_)
+                ),
+                "expected Other({msg:?}) to map to Disconnected"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_non_disconnect_transport_and_typed_errors() {
+        for msg in [
+            "Service no longer available",
+            "Characteristic not found",
+            "Service not found",
+            "GATT write failed: invalid length",
+            "ATT error 0x0e",
+        ] {
+            assert!(
+                matches!(
+                    map_btleplug_err(btleplug::Error::RuntimeError(msg.into())),
+                    Joy2Error::Transport(_)
+                ),
+                "expected RuntimeError({msg:?}) to remain Transport"
+            );
+            assert!(
+                matches!(
+                    map_btleplug_err(btleplug::Error::Other(Box::new(std::io::Error::other(msg)))),
+                    Joy2Error::Transport(_)
+                ),
+                "expected Other({msg:?}) to remain Transport"
+            );
+        }
+
+        assert!(matches!(
+            map_btleplug_err(btleplug::Error::NoSuchCharacteristic),
+            Joy2Error::Transport(_)
+        ));
+        assert!(matches!(
+            map_btleplug_err(btleplug::Error::TimedOut(Duration::from_secs(5))),
+            Joy2Error::Transport(_)
+        ));
+        assert!(matches!(
+            map_btleplug_err(btleplug::Error::PermissionDenied),
+            Joy2Error::PermissionDenied
+        ));
+        assert!(matches!(
+            map_btleplug_err(btleplug::Error::NoAdapterAvailable),
+            Joy2Error::AdapterUnavailable
+        ));
+        assert!(matches!(
+            map_btleplug_err(btleplug::Error::DeviceNotFound),
+            Joy2Error::DeviceNotFound(_)
+        ));
     }
 }

@@ -345,19 +345,26 @@ pub(super) async fn run_controller_actor(
         }
     };
 
+    let mut initial_link_lost = false;
     if kind.capabilities().player_led_count > 0
         && let Some(pat) = config.initial_led_pattern
     {
         led_pattern = Some(pat);
         led_blink_on = true;
         let frame = build_set_player_leds(led_mask_for(pat, true));
-        let _ = write_command_paced(
+        if let Err(err) = write_command_paced(
             conn.as_mut(),
             &mut last_cmd_write_at,
             config.command_write_pacing,
             &frame,
         )
-        .await;
+        .await
+        {
+            warn!(id = %id, "initial LED pattern write failed: {err}");
+            if is_link_loss(&err, conn.as_ref()).await {
+                initial_link_lost = true;
+            }
+        }
         next_led_at = next_led_interval(led_pattern, config.keepalive_led_interval)
             .map(|d| Instant::now() + d);
     }
@@ -366,80 +373,106 @@ pub(super) async fn run_controller_actor(
         let mut disconnect_reply: Option<oneshot::Sender<Result<(), Joy2Error>>> = None;
         let mut manual_stop = false;
 
-        loop {
-            let next_sleep = pipeline.next_deadline_us().map(|deadline_us| {
-                tokio::time::sleep_until(start + Duration::from_micros(deadline_us))
-            });
-            tokio::pin!(next_sleep);
-            let next_haptic_sleep = next_haptic_at.map(tokio::time::sleep_until);
-            tokio::pin!(next_haptic_sleep);
-            let next_led_sleep = next_led_at.map(tokio::time::sleep_until);
-            tokio::pin!(next_led_sleep);
-            let next_rumble_sleep = hd_rumble.next_tick.map(tokio::time::sleep_until);
-            tokio::pin!(next_rumble_sleep);
+        if !std::mem::take(&mut initial_link_lost) {
+            loop {
+                let next_sleep = pipeline.next_deadline_us().map(|deadline_us| {
+                    tokio::time::sleep_until(start + Duration::from_micros(deadline_us))
+                });
+                tokio::pin!(next_sleep);
+                let next_haptic_sleep = next_haptic_at.map(tokio::time::sleep_until);
+                tokio::pin!(next_haptic_sleep);
+                let next_led_sleep = next_led_at.map(tokio::time::sleep_until);
+                tokio::pin!(next_led_sleep);
+                let next_rumble_sleep = hd_rumble.next_tick.map(tokio::time::sleep_until);
+                tokio::pin!(next_rumble_sleep);
 
-            tokio::select! {
-                maybe_pkt = notif_stream.next() => {
-                    let Some(pkt) = maybe_pkt else {
-                        debug!(id = %id, "notification stream ended");
-                        break;
-                    };
-                    if pkt.characteristic == COMMAND_RESPONSE {
-                        if let Ok(spi_resp) = SpiFlashResponse::parse(&pkt.payload)
-                            && let Some(pos) = pending_cmds.iter().position(|entry| {
-                                matches!(entry, PendingCommandReply::Spi { address, .. } if *address == spi_resp.address)
-                            })
-                            && let Some(PendingCommandReply::Spi { reply, .. }) = pending_cmds.remove(pos)
-                        {
-                            let _ = reply.send(Ok(spi_resp));
+                tokio::select! {
+                    maybe_pkt = notif_stream.next() => {
+                        let Some(pkt) = maybe_pkt else {
+                            debug!(id = %id, "notification stream ended");
+                            break;
+                        };
+                        if pkt.characteristic == COMMAND_RESPONSE {
+                            if let Ok(spi_resp) = SpiFlashResponse::parse(&pkt.payload)
+                                && let Some(pos) = pending_cmds.iter().position(|entry| {
+                                    matches!(entry, PendingCommandReply::Spi { address, .. } if *address == spi_resp.address)
+                                })
+                                && let Some(PendingCommandReply::Spi { reply, .. }) = pending_cmds.remove(pos)
+                            {
+                                let _ = reply.send(Ok(spi_resp));
+                                continue;
+                            }
+
+                            match VendorResponseFrame::parse(&pkt.payload) {
+                                Ok(vendor_resp) => {
+                                    if let Some(pos) = pending_cmds.iter().position(|entry| {
+                                        matches!(entry, PendingCommandReply::Vendor { cmd, subcmd, .. } if *cmd == vendor_resp.cmd && *subcmd == vendor_resp.subcmd)
+                                    }) && let Some(PendingCommandReply::Vendor { reply, .. }) = pending_cmds.remove(pos)
+                                    {
+                                        let _ = reply.send(Ok(vendor_resp));
+                                    } else {
+                                        debug!(
+                                            id = %id,
+                                            cmd = vendor_resp.cmd,
+                                            direction = vendor_resp.direction,
+                                            subcmd = vendor_resp.subcmd,
+                                            status = ?vendor_resp.status,
+                                            len = vendor_resp.payload.len(),
+                                            "unmatched COMMAND_RESPONSE vendor frame"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    debug!(id = %id, "ignored unrecognized COMMAND_RESPONSE packet: {err}");
+                                }
+                            }
                             continue;
                         }
 
-                        match VendorResponseFrame::parse(&pkt.payload) {
-                            Ok(vendor_resp) => {
-                                if let Some(pos) = pending_cmds.iter().position(|entry| {
-                                    matches!(entry, PendingCommandReply::Vendor { cmd, subcmd, .. } if *cmd == vendor_resp.cmd && *subcmd == vendor_resp.subcmd)
-                                }) && let Some(PendingCommandReply::Vendor { reply, .. }) = pending_cmds.remove(pos)
-                                {
-                                    let _ = reply.send(Ok(vendor_resp));
-                                } else {
-                                    debug!(
-                                        id = %id,
-                                        cmd = vendor_resp.cmd,
-                                        direction = vendor_resp.direction,
-                                        subcmd = vendor_resp.subcmd,
-                                        status = ?vendor_resp.status,
-                                        len = vendor_resp.payload.len(),
-                                        "unmatched COMMAND_RESPONSE vendor frame"
+                        let now_us = start.elapsed().as_micros() as u64;
+                        #[cfg(feature = "experimental-audio")]
+                        if pkt.characteristic == INPUT_PROCON2_HEADSET {
+                            match decode_procon2_headset_report(&pkt.payload) {
+                                Ok((decoded, audio_frame)) => {
+                                    let prev_jack = *audio_jack_tx.borrow();
+                                    if prev_jack != audio_frame.jack_state {
+                                        let _ = audio_jack_tx.send(audio_frame.jack_state);
+                                        let _ = audio_tx.send(AudioEvent::JackStateChanged {
+                                            previous: prev_jack,
+                                            current: audio_frame.jack_state,
+                                        });
+                                    }
+                                    let assembled_opus = opus_assembler.push_fragment(&audio_frame);
+                                    let _ = audio_tx.send(AudioEvent::MicFrameReceived(audio_frame));
+                                    if let Some(opus_pkt) = assembled_opus {
+                                        let _ = audio_tx.send(AudioEvent::OpusPacketReceived(opus_pkt));
+                                    }
+
+                                    #[cfg(feature = "nfc")]
+                                    update_nfc_processor_state(&decoded, &nfc_state_tx, &nfc_tx);
+
+                                    dispatch_decoded_report(
+                                        pkt.characteristic,
+                                        kind,
+                                        conn_state,
+                                        now_us,
+                                        decoded,
+                                        config.emit_raw_reports,
+                                        &mut last_power,
+                                        &mut pipeline,
+                                        &snapshot_tx,
+                                        &event_tx,
                                     );
                                 }
+                                Err(err) => {
+                                    warn!(id = %id, char = %pkt.characteristic, "ignored malformed headset packet: {err}");
+                                }
                             }
-                            Err(err) => {
-                                debug!(id = %id, "ignored unrecognized COMMAND_RESPONSE packet: {err}");
-                            }
+                            continue;
                         }
-                        continue;
-                    }
 
-                    let now_us = start.elapsed().as_micros() as u64;
-                    #[cfg(feature = "experimental-audio")]
-                    if pkt.characteristic == INPUT_PROCON2_HEADSET {
-                        match decode_procon2_headset_report(&pkt.payload) {
-                            Ok((decoded, audio_frame)) => {
-                                let prev_jack = *audio_jack_tx.borrow();
-                                if prev_jack != audio_frame.jack_state {
-                                    let _ = audio_jack_tx.send(audio_frame.jack_state);
-                                    let _ = audio_tx.send(AudioEvent::JackStateChanged {
-                                        previous: prev_jack,
-                                        current: audio_frame.jack_state,
-                                    });
-                                }
-                                let assembled_opus = opus_assembler.push_fragment(&audio_frame);
-                                let _ = audio_tx.send(AudioEvent::MicFrameReceived(audio_frame));
-                                if let Some(opus_pkt) = assembled_opus {
-                                    let _ = audio_tx.send(AudioEvent::OpusPacketReceived(opus_pkt));
-                                }
-
+                        match decode_input_report(pkt.characteristic, kind, &pkt.payload) {
+                            Ok(decoded) => {
                                 #[cfg(feature = "nfc")]
                                 update_nfc_processor_state(&decoded, &nfc_state_tx, &nfc_tx);
 
@@ -457,101 +490,36 @@ pub(super) async fn run_controller_actor(
                                 );
                             }
                             Err(err) => {
-                                warn!(id = %id, char = %pkt.characteristic, "ignored malformed headset packet: {err}");
+                                warn!(id = %id, char = %pkt.characteristic, "ignored malformed/unsupported packet: {err}");
                             }
                         }
-                        continue;
                     }
-
-                    match decode_input_report(pkt.characteristic, kind, &pkt.payload) {
-                        Ok(decoded) => {
-                            #[cfg(feature = "nfc")]
-                            update_nfc_processor_state(&decoded, &nfc_state_tx, &nfc_tx);
-
-                            dispatch_decoded_report(
-                                pkt.characteristic,
-                                kind,
-                                conn_state,
-                                now_us,
-                                decoded,
-                                config.emit_raw_reports,
-                                &mut last_power,
-                                &mut pipeline,
-                                &snapshot_tx,
-                                &event_tx,
-                            );
+                    () = async {
+                        if let Some(timer) = next_sleep.as_mut().as_pin_mut() {
+                            timer.await;
+                        } else {
+                            std::future::pending::<()>().await;
                         }
-                        Err(err) => {
-                            warn!(id = %id, char = %pkt.characteristic, "ignored malformed/unsupported packet: {err}");
-                        }
-                    }
-                }
-                () = async {
-                    if let Some(timer) = next_sleep.as_mut().as_pin_mut() {
-                        timer.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    let now_us = start.elapsed().as_micros() as u64;
-                    let ticked = pipeline.tick(now_us);
-                    if !ticked.is_empty() {
-                        for ev in ticked {
-                            let _ = event_tx.send(ControllerEvent::Input(ev));
-                        }
-                        publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
-                    }
-                }
-                () = async {
-                    if let Some(timer) = next_haptic_sleep.as_mut().as_pin_mut() {
-                        timer.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    if let Some((preset, delay_after)) = haptic_queue.pop_front() {
-                        let frame = build_play_haptic_preset(preset.sample_id());
-                        match write_command_paced(
-                            conn.as_mut(),
-                            &mut last_cmd_write_at,
-                            config.command_write_pacing,
-                            &frame,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                next_haptic_at = (!haptic_queue.is_empty())
-                                    .then(|| Instant::now() + delay_after);
+                    } => {
+                        let now_us = start.elapsed().as_micros() as u64;
+                        let ticked = pipeline.tick(now_us);
+                        if !ticked.is_empty() {
+                            for ev in ticked {
+                                let _ = event_tx.send(ControllerEvent::Input(ev));
                             }
-                            Err(err) => {
-                                warn!(id = %id, "scheduled haptic write failed: {err}");
-                                haptic_queue.clear();
-                                next_haptic_at = None;
-                            }
+                            publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
                         }
-                    } else {
-                        next_haptic_at = None;
                     }
-                }
-                () = async {
-                    if let Some(timer) = next_led_sleep.as_mut().as_pin_mut() {
-                        timer.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    if let Some(pat) = led_pattern {
-                        let interval = next_led_interval(led_pattern, config.keepalive_led_interval);
-                        let skip_keepalive_write = !matches!(pat, PlayerLedPattern::Blink { .. })
-                            && interval.is_some_and(|d| {
-                                last_cmd_write_at.is_some_and(|t| t.elapsed() < d / 2)
-                            });
-                        if !skip_keepalive_write {
-                            if matches!(pat, PlayerLedPattern::Blink { .. }) {
-                                led_blink_on = !led_blink_on;
-                            }
-                            let frame = build_set_player_leds(led_mask_for(pat, led_blink_on));
-                            if let Err(err) = write_command_paced(
+                    () = async {
+                        if let Some(timer) = next_haptic_sleep.as_mut().as_pin_mut() {
+                            timer.await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        if let Some((preset, delay_after)) = haptic_queue.pop_front() {
+                            let frame = build_play_haptic_preset(preset.sample_id());
+                            match write_command_paced(
                                 conn.as_mut(),
                                 &mut last_cmd_write_at,
                                 config.command_write_pacing,
@@ -559,61 +527,270 @@ pub(super) async fn run_controller_actor(
                             )
                             .await
                             {
-                                warn!(id = %id, "scheduled LED pattern write failed: {err}");
+                                Ok(()) => {
+                                    next_haptic_at = (!haptic_queue.is_empty())
+                                        .then(|| Instant::now() + delay_after);
+                                }
+                                Err(err) => {
+                                    warn!(id = %id, "scheduled haptic write failed: {err}");
+                                    haptic_queue.clear();
+                                    next_haptic_at = None;
+                                    if is_link_loss(&err, conn.as_ref()).await {
+                                        break;
+                                    }
+                                }
                             }
+                        } else {
+                            next_haptic_at = None;
                         }
-                        next_led_at = interval.map(|d| Instant::now() + d);
-                    } else {
-                        next_led_at = None;
                     }
-                }
-                () = async {
-                    if let Some(timer) = next_rumble_sleep.as_mut().as_pin_mut() {
-                        timer.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    if let Err(err) = hd_rumble.tick(conn.as_mut(), kind).await {
-                        warn!(id = %id, "scheduled HD Rumble 2 tick failed: {err}");
-                        hd_rumble.on_link_down();
-                    }
-                }
-                maybe_cmd = cmd_rx.recv() => {
-                    let Some(cmd) = maybe_cmd else {
-                        manual_stop = true;
-                        break;
-                    };
-                    match cmd {
-                        ActorCommand::Write { char_uuid, data, mode, reply } => {
-                            let res = if char_uuid == COMMAND_WRITE && mode == WriteMode::WithoutResponse {
-                                write_command_paced(
+                    () = async {
+                        if let Some(timer) = next_led_sleep.as_mut().as_pin_mut() {
+                            timer.await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        if let Some(pat) = led_pattern {
+                            let interval = next_led_interval(led_pattern, config.keepalive_led_interval);
+                            let skip_keepalive_write = !matches!(pat, PlayerLedPattern::Blink { .. })
+                                && interval.is_some_and(|d| {
+                                    last_cmd_write_at.is_some_and(|t| t.elapsed() < d / 2)
+                                });
+                            if !skip_keepalive_write {
+                                if matches!(pat, PlayerLedPattern::Blink { .. }) {
+                                    led_blink_on = !led_blink_on;
+                                }
+                                let frame = build_set_player_leds(led_mask_for(pat, led_blink_on));
+                                if let Err(err) = write_command_paced(
                                     conn.as_mut(),
                                     &mut last_cmd_write_at,
                                     config.command_write_pacing,
-                                    &data,
+                                    &frame,
                                 )
                                 .await
-                            } else {
-                                conn.write(char_uuid, &data, mode).await
-                            };
-                            let _ = reply.send(res);
-                        }
-                        ActorCommand::SetFeatureMask { mask, delay, reply } => {
-                            active_feature_mask = Some(mask);
-                            let res =
-                                activate_feature_mask_on_conn(conn.as_mut(), mask, delay).await;
-                            if res.is_ok() {
-                                last_cmd_write_at = Some(Instant::now());
+                                {
+                                    warn!(id = %id, "scheduled LED pattern write failed: {err}");
+                                    if is_link_loss(&err, conn.as_ref()).await {
+                                        break;
+                                    }
+                                }
                             }
-                            let _ = reply.send(res);
+                            next_led_at = interval.map(|d| Instant::now() + d);
+                        } else {
+                            next_led_at = None;
                         }
-                        ActorCommand::PlayHapticPattern { pattern, reply } => {
-                            let mut queue = expand_haptic_pattern(&pattern, config.haptic_safety);
-                            haptic_queue.clear();
-                            next_haptic_at = None;
-                            if let Some((first, delay_after)) = queue.pop_front() {
-                                let frame = build_play_haptic_preset(first.sample_id());
+                    }
+                    () = async {
+                        if let Some(timer) = next_rumble_sleep.as_mut().as_pin_mut() {
+                            timer.await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        if let Err(err) = hd_rumble.tick(conn.as_mut(), kind).await {
+                            warn!(id = %id, "scheduled HD Rumble 2 tick failed: {err}");
+                            hd_rumble.on_link_down();
+                            if is_link_loss(&err, conn.as_ref()).await {
+                                break;
+                            }
+                        }
+                    }
+                    maybe_cmd = cmd_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else {
+                            manual_stop = true;
+                            break;
+                        };
+                        match cmd {
+                            ActorCommand::Write { char_uuid, data, mode, reply } => {
+                                let res = if char_uuid == COMMAND_WRITE && mode == WriteMode::WithoutResponse {
+                                    write_command_paced(
+                                        conn.as_mut(),
+                                        &mut last_cmd_write_at,
+                                        config.command_write_pacing,
+                                        &data,
+                                    )
+                                    .await
+                                } else {
+                                    conn.write(char_uuid, &data, mode).await
+                                };
+                                let link_lost = match &res {
+                                    Err(err) => {
+                                        let lost = is_link_loss(err, conn.as_ref()).await;
+                                        if lost {
+                                            warn!(id = %id, char = %char_uuid, "write failed due to link loss: {err}");
+                                        }
+                                        lost
+                                    }
+                                    Ok(()) => false,
+                                };
+                                let _ = reply.send(res);
+                                if link_lost {
+                                    break;
+                                }
+                            }
+                            ActorCommand::SetFeatureMask { mask, delay, reply } => {
+                                active_feature_mask = Some(mask);
+                                let res =
+                                    activate_feature_mask_on_conn(conn.as_mut(), mask, delay).await;
+                                let link_lost = match &res {
+                                    Ok(()) => {
+                                        last_cmd_write_at = Some(Instant::now());
+                                        false
+                                    }
+                                    Err(err) => {
+                                        let lost = is_link_loss(err, conn.as_ref()).await;
+                                        if lost {
+                                            warn!(id = %id, "feature mask activation failed due to link loss: {err}");
+                                        }
+                                        lost
+                                    }
+                                };
+                                let _ = reply.send(res);
+                                if link_lost {
+                                    break;
+                                }
+                            }
+                            ActorCommand::PlayHapticPattern { pattern, reply } => {
+                                let mut queue = expand_haptic_pattern(&pattern, config.haptic_safety);
+                                haptic_queue.clear();
+                                next_haptic_at = None;
+                                if let Some((first, delay_after)) = queue.pop_front() {
+                                    let frame = build_play_haptic_preset(first.sample_id());
+                                    let res = write_command_paced(
+                                        conn.as_mut(),
+                                        &mut last_cmd_write_at,
+                                        config.command_write_pacing,
+                                        &frame,
+                                    )
+                                    .await;
+                                    let link_lost = match &res {
+                                        Ok(()) => {
+                                            if !queue.is_empty() {
+                                                haptic_queue = queue;
+                                                next_haptic_at = Some(Instant::now() + delay_after);
+                                            }
+                                            false
+                                        }
+                                        Err(err) => {
+                                            let lost = is_link_loss(err, conn.as_ref()).await;
+                                            if lost {
+                                                warn!(id = %id, "haptic pattern write failed due to link loss: {err}");
+                                            }
+                                            lost
+                                        }
+                                    };
+                                    let _ = reply.send(res);
+                                    if link_lost {
+                                        break;
+                                    }
+                                } else {
+                                    let _ = reply.send(Ok(()));
+                                }
+                            }
+                            ActorCommand::StopHaptics => {
+                                haptic_queue.clear();
+                                next_haptic_at = None;
+                            }
+                            ActorCommand::InitHdRumble { reply } => {
+                                let (res, link_lost) = if kind.capabilities().has_haptics {
+                                    let res = hd_rumble
+                                        .ensure_init(
+                                            conn.as_mut(),
+                                            &mut last_cmd_write_at,
+                                            config.command_write_pacing,
+                                        )
+                                        .await;
+                                    let link_lost = match &res {
+                                        Err(err)
+                                            if !matches!(err, Joy2Error::UnsupportedCapability(_)) =>
+                                        {
+                                            let lost = is_link_loss(err, conn.as_ref()).await;
+                                            if lost {
+                                                warn!(id = %id, "HD Rumble 2 init failed due to link loss: {err}");
+                                            }
+                                            lost
+                                        }
+                                        _ => false,
+                                    };
+                                    (res, link_lost)
+                                } else {
+                                    (Err(Joy2Error::UnsupportedCapability("haptics")), false)
+                                };
+                                let _ = reply.send(res);
+                                if link_lost {
+                                    break;
+                                }
+                            }
+                            ActorCommand::PlayHdRumbleTone {
+                                left,
+                                right,
+                                duration,
+                                options,
+                                reply,
+                            } => {
+                                let (res, link_lost) = if kind.capabilities().has_haptics {
+                                    let res = hd_rumble
+                                        .start_lease(
+                                            conn.as_mut(),
+                                            kind,
+                                            &mut last_cmd_write_at,
+                                            config.command_write_pacing,
+                                            HdRumbleLeaseRequest {
+                                                left,
+                                                right,
+                                                duration,
+                                                options,
+                                            },
+                                        )
+                                        .await;
+                                    let link_lost = match &res {
+                                        Err(err)
+                                            if !matches!(err, Joy2Error::UnsupportedCapability(_)) =>
+                                        {
+                                            let lost = is_link_loss(err, conn.as_ref()).await;
+                                            if lost {
+                                                warn!(id = %id, "HD Rumble 2 tone write failed due to link loss: {err}");
+                                            }
+                                            lost
+                                        }
+                                        _ => false,
+                                    };
+                                    (res, link_lost)
+                                } else {
+                                    (Err(Joy2Error::UnsupportedCapability("haptics")), false)
+                                };
+                                let _ = reply.send(res);
+                                if link_lost {
+                                    break;
+                                }
+                            }
+                            ActorCommand::StopHdRumble { reply } => {
+                                let (res, link_lost) = if kind.capabilities().has_haptics {
+                                    let res = hd_rumble.stop(conn.as_mut(), kind).await;
+                                    let link_lost = match &res {
+                                        Err(err)
+                                            if !matches!(err, Joy2Error::UnsupportedCapability(_)) =>
+                                        {
+                                            let lost = is_link_loss(err, conn.as_ref()).await;
+                                            if lost {
+                                                warn!(id = %id, "HD Rumble 2 stop write failed due to link loss: {err}");
+                                            }
+                                            lost
+                                        }
+                                        _ => false,
+                                    };
+                                    (res, link_lost)
+                                } else {
+                                    (Err(Joy2Error::UnsupportedCapability("haptics")), false)
+                                };
+                                let _ = reply.send(res);
+                                if link_lost {
+                                    break;
+                                }
+                            }
+                            ActorCommand::SetPlayerLedPattern { pattern, reply } => {
+                                let frame = build_set_player_leds(led_mask_for(pattern, true));
                                 let res = write_command_paced(
                                     conn.as_mut(),
                                     &mut last_cmd_write_at,
@@ -621,182 +798,152 @@ pub(super) async fn run_controller_actor(
                                     &frame,
                                 )
                                 .await;
-                                if res.is_ok() && !queue.is_empty() {
-                                    haptic_queue = queue;
-                                    next_haptic_at = Some(Instant::now() + delay_after);
-                                }
-                                let _ = reply.send(res);
-                            } else {
-                                let _ = reply.send(Ok(()));
-                            }
-                        }
-                        ActorCommand::StopHaptics => {
-                            haptic_queue.clear();
-                            next_haptic_at = None;
-                        }
-                        ActorCommand::InitHdRumble { reply } => {
-                            let res = if kind.capabilities().has_haptics {
-                                hd_rumble
-                                    .ensure_init(
-                                        conn.as_mut(),
-                                        &mut last_cmd_write_at,
-                                        config.command_write_pacing,
-                                    )
-                                    .await
-                            } else {
-                                Err(Joy2Error::UnsupportedCapability("haptics"))
-                            };
-                            let _ = reply.send(res);
-                        }
-                        ActorCommand::PlayHdRumbleTone {
-                            left,
-                            right,
-                            duration,
-                            options,
-                            reply,
-                        } => {
-                            let res = if kind.capabilities().has_haptics {
-                                hd_rumble
-                                    .start_lease(
-                                        conn.as_mut(),
-                                        kind,
-                                        &mut last_cmd_write_at,
-                                        config.command_write_pacing,
-                                        HdRumbleLeaseRequest {
-                                            left,
-                                            right,
-                                            duration,
-                                            options,
-                                        },
-                                    )
-                                    .await
-                            } else {
-                                Err(Joy2Error::UnsupportedCapability("haptics"))
-                            };
-                            let _ = reply.send(res);
-                        }
-                        ActorCommand::StopHdRumble { reply } => {
-                            let res = if kind.capabilities().has_haptics {
-                                hd_rumble.stop(conn.as_mut(), kind).await
-                            } else {
-                                Err(Joy2Error::UnsupportedCapability("haptics"))
-                            };
-                            let _ = reply.send(res);
-                        }
-                        ActorCommand::SetPlayerLedPattern { pattern, reply } => {
-                            let frame = build_set_player_leds(led_mask_for(pattern, true));
-                            let res = write_command_paced(
-                                conn.as_mut(),
-                                &mut last_cmd_write_at,
-                                config.command_write_pacing,
-                                &frame,
-                            )
-                            .await;
-                            if res.is_ok() {
-                                led_pattern = if matches!(pattern, PlayerLedPattern::Off) {
-                                    None
-                                } else {
-                                    Some(pattern)
+                                let link_lost = match &res {
+                                    Ok(()) => {
+                                        led_pattern = if matches!(pattern, PlayerLedPattern::Off) {
+                                            None
+                                        } else {
+                                            Some(pattern)
+                                        };
+                                        led_blink_on = true;
+                                        next_led_at =
+                                            next_led_interval(led_pattern, config.keepalive_led_interval)
+                                                .map(|d| Instant::now() + d);
+                                        false
+                                    }
+                                    Err(err) => {
+                                        let lost = is_link_loss(err, conn.as_ref()).await;
+                                        if lost {
+                                            warn!(id = %id, "player LED write failed due to link loss: {err}");
+                                        }
+                                        lost
+                                    }
                                 };
-                                led_blink_on = true;
-                                next_led_at =
-                                    next_led_interval(led_pattern, config.keepalive_led_interval)
-                                        .map(|d| Instant::now() + d);
-                            }
-                            let _ = reply.send(res);
-                        }
-                        ActorCommand::ReadSpiFlash { address, length, reply } => {
-                            if !cmd_response_subscribed {
-                                let _ = reply.send(Err(Joy2Error::UnsupportedCapability("command_response")));
-                            } else {
-                                let frame = build_spi_flash_read(address, length);
-                                match write_command_paced(
-                                    conn.as_mut(),
-                                    &mut last_cmd_write_at,
-                                    config.command_write_pacing,
-                                    &frame,
-                                )
-                                .await
-                                {
-                                    Ok(()) => pending_cmds.push_back(PendingCommandReply::Spi {
-                                        address,
-                                        reply,
-                                    }),
-                                    Err(err) => {
-                                        let _ = reply.send(Err(err));
-                                    }
-                                }
-                            }
-                        }
-                        ActorCommand::SendVendorCommand { cmd, subcmd, payload, reply } => {
-                            if !cmd_response_subscribed {
-                                let _ = reply.send(Err(Joy2Error::UnsupportedCapability("command_response")));
-                            } else {
-                                let frame = build_vendor_91_command(cmd, subcmd, &payload);
-                                match write_command_paced(
-                                    conn.as_mut(),
-                                    &mut last_cmd_write_at,
-                                    config.command_write_pacing,
-                                    &frame,
-                                )
-                                .await
-                                {
-                                    Ok(()) => pending_cmds.push_back(PendingCommandReply::Vendor {
-                                        cmd,
-                                        subcmd,
-                                        reply,
-                                    }),
-                                    Err(err) => {
-                                        let _ = reply.send(Err(err));
-                                    }
-                                }
-                            }
-                        }
-                        #[cfg(feature = "experimental-audio")]
-                        ActorCommand::EnableHeadsetAudio { reply } => {
-                            if !has_headset_input {
-                                let _ = reply.send(Err(Joy2Error::UnsupportedCapability("procon2_headset_gatt")));
-                            } else {
-                                let res = conn.subscribe(INPUT_PROCON2_HEADSET).await;
-                                if res.is_ok() {
-                                    headset_stream_enabled = true;
-                                }
                                 let _ = reply.send(res);
+                                if link_lost {
+                                    break;
+                                }
                             }
-                        }
-                        ActorCommand::SetStickCalibration { side, calibration } => {
-                            pipeline.set_stick_calibration(side, calibration);
-                        }
-                        ActorCommand::RecenterImu => {
-                            pipeline.recenter_imu();
-                            publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
-                        }
-                        ActorCommand::ExportProfile { reply } => {
-                            let _ = reply.send(build_exported_profile(
-                                &id,
-                                kind,
-                                &pipeline,
-                                &config,
-                                active_feature_mask,
-                            ));
-                        }
-                        ActorCommand::Disconnect { clear_outputs, reply } => {
-                            if clear_outputs && hd_rumble.active {
-                                let _ = hd_rumble.stop(conn.as_mut(), kind).await;
+                            ActorCommand::ReadSpiFlash { address, length, reply } => {
+                                if !cmd_response_subscribed {
+                                    let _ = reply.send(Err(Joy2Error::UnsupportedCapability("command_response")));
+                                } else {
+                                    let frame = build_spi_flash_read(address, length);
+                                    match write_command_paced(
+                                        conn.as_mut(),
+                                        &mut last_cmd_write_at,
+                                        config.command_write_pacing,
+                                        &frame,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => pending_cmds.push_back(PendingCommandReply::Spi {
+                                            address,
+                                            reply,
+                                        }),
+                                        Err(err) => {
+                                            let link_lost = is_link_loss(&err, conn.as_ref()).await;
+                                            if link_lost {
+                                                warn!(id = %id, "SPI flash read write failed due to link loss: {err}");
+                                            }
+                                            let _ = reply.send(Err(err));
+                                            if link_lost {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            if clear_outputs && kind.capabilities().player_led_count > 0 {
-                                let frame = build_set_player_leds(0x00);
-                                let _ = write_command_paced(
-                                    conn.as_mut(),
-                                    &mut last_cmd_write_at,
-                                    config.command_write_pacing,
-                                    &frame,
-                                )
-                                .await;
+                            ActorCommand::SendVendorCommand { cmd, subcmd, payload, reply } => {
+                                if !cmd_response_subscribed {
+                                    let _ = reply.send(Err(Joy2Error::UnsupportedCapability("command_response")));
+                                } else {
+                                    let frame = build_vendor_91_command(cmd, subcmd, &payload);
+                                    match write_command_paced(
+                                        conn.as_mut(),
+                                        &mut last_cmd_write_at,
+                                        config.command_write_pacing,
+                                        &frame,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => pending_cmds.push_back(PendingCommandReply::Vendor {
+                                            cmd,
+                                            subcmd,
+                                            reply,
+                                        }),
+                                        Err(err) => {
+                                            let link_lost = is_link_loss(&err, conn.as_ref()).await;
+                                            if link_lost {
+                                                warn!(id = %id, "vendor command write failed due to link loss: {err}");
+                                            }
+                                            let _ = reply.send(Err(err));
+                                            if link_lost {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            disconnect_reply = Some(reply);
-                            manual_stop = true;
-                            break;
+                            #[cfg(feature = "experimental-audio")]
+                            ActorCommand::EnableHeadsetAudio { reply } => {
+                                if !has_headset_input {
+                                    let _ = reply.send(Err(Joy2Error::UnsupportedCapability("procon2_headset_gatt")));
+                                } else {
+                                    let res = conn.subscribe(INPUT_PROCON2_HEADSET).await;
+                                    let link_lost = match &res {
+                                        Ok(()) => {
+                                            headset_stream_enabled = true;
+                                            false
+                                        }
+                                        Err(err) => {
+                                            let lost = is_link_loss(err, conn.as_ref()).await;
+                                            if lost {
+                                                warn!(id = %id, "headset audio subscribe failed due to link loss: {err}");
+                                            }
+                                            lost
+                                        }
+                                    };
+                                    let _ = reply.send(res);
+                                    if link_lost {
+                                        break;
+                                    }
+                                }
+                            }
+                            ActorCommand::SetStickCalibration { side, calibration } => {
+                                pipeline.set_stick_calibration(side, calibration);
+                            }
+                            ActorCommand::RecenterImu => {
+                                pipeline.recenter_imu();
+                                publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
+                            }
+                            ActorCommand::ExportProfile { reply } => {
+                                let _ = reply.send(build_exported_profile(
+                                    &id,
+                                    kind,
+                                    &pipeline,
+                                    &config,
+                                    active_feature_mask,
+                                ));
+                            }
+                            ActorCommand::Disconnect { clear_outputs, reply } => {
+                                if clear_outputs && hd_rumble.active {
+                                    let _ = hd_rumble.stop(conn.as_mut(), kind).await;
+                                }
+                                if clear_outputs && kind.capabilities().player_led_count > 0 {
+                                    let frame = build_set_player_leds(0x00);
+                                    let _ = write_command_paced(
+                                        conn.as_mut(),
+                                        &mut last_cmd_write_at,
+                                        config.command_write_pacing,
+                                        &frame,
+                                    )
+                                    .await;
+                                }
+                                disconnect_reply = Some(reply);
+                                manual_stop = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -990,36 +1137,58 @@ pub(super) async fn run_controller_actor(
                             conn = new_conn;
                             notif_stream = new_stream;
                             last_cmd_write_at = None;
-                            if hd_rumble.enabled_ever {
-                                let _ = hd_rumble
+                            let mut restore_link_lost = false;
+                            if hd_rumble.enabled_ever
+                                && let Err(err) = hd_rumble
                                     .ensure_init(
                                         conn.as_mut(),
                                         &mut last_cmd_write_at,
                                         config.command_write_pacing,
                                     )
-                                    .await;
+                                    .await
+                            {
+                                warn!(id = %id, attempt, "reconnect HD Rumble 2 init failed: {err}");
+                                if is_link_loss(&err, conn.as_ref()).await {
+                                    restore_link_lost = true;
+                                }
                             }
-                            if let Some(pat) = led_pattern {
+                            if !restore_link_lost && let Some(pat) = led_pattern {
                                 led_blink_on = true;
                                 let frame = build_set_player_leds(led_mask_for(pat, led_blink_on));
-                                let _ = write_command_paced(
+                                if let Err(err) = write_command_paced(
                                     conn.as_mut(),
                                     &mut last_cmd_write_at,
                                     config.command_write_pacing,
                                     &frame,
                                 )
-                                .await;
-                                next_led_at =
-                                    next_led_interval(led_pattern, config.keepalive_led_interval)
-                                        .map(|d| Instant::now() + d);
+                                .await
+                                {
+                                    warn!(id = %id, attempt, "reconnect LED pattern write failed: {err}");
+                                    if is_link_loss(&err, conn.as_ref()).await {
+                                        restore_link_lost = true;
+                                    }
+                                }
+                                if !restore_link_lost {
+                                    next_led_at = next_led_interval(
+                                        led_pattern,
+                                        config.keepalive_led_interval,
+                                    )
+                                    .map(|d| Instant::now() + d);
+                                }
                             }
-                            transition_state(
-                                &mut conn_state,
-                                ConnectionState::Connected,
-                                &event_tx,
-                            );
-                            publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
-                            continue 'session;
+                            if restore_link_lost {
+                                hd_rumble.on_link_down();
+                                next_led_at = None;
+                                let _ = conn.disconnect().await;
+                            } else {
+                                transition_state(
+                                    &mut conn_state,
+                                    ConnectionState::Connected,
+                                    &event_tx,
+                                );
+                                publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
+                                continue 'session;
+                            }
                         }
                         Err(err) => {
                             warn!(id = %id, attempt, "reconnect init failed: {err}");
@@ -1107,6 +1276,14 @@ fn handle_reconnect_cmd(
             false
         }
     }
+}
+
+async fn is_link_loss(err: &Joy2Error, conn: &dyn BleConnection) -> bool {
+    matches!(err, Joy2Error::Disconnected(_))
+        || matches!(
+            conn.is_connected().await,
+            Ok(false) | Err(Joy2Error::Disconnected(_))
+        )
 }
 
 async fn write_command_paced(

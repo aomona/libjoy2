@@ -379,5 +379,9 @@ pub trait BleConnection: Send + Sync + 'static {
         data: &[u8],
         mode: WriteMode,
     ) -> Result<(), Joy2Error>;
+    /// Returns whether the underlying BLE connection is currently active.
+    async fn is_connected(&self) -> Result<bool, Joy2Error> {
+        Ok(true)
+    }
     async fn disconnect(&mut self) -> Result<(), Joy2Error>;
 }
