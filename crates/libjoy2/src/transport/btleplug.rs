@@ -183,6 +183,13 @@ impl ScanEventProcessor for BtleplugEventProcessor {
             | CentralEvent::ManufacturerDataAdvertisement { id, .. }
             | CentralEvent::ServicesAdvertisement { id, .. }
             | CentralEvent::RssiUpdate { id, .. } => id,
+            CentralEvent::DeviceDisconnected(id) => {
+                let id_str = id.to_string();
+                evict_cached_peripheral(&self.peripherals, &id_str);
+                self.emitted.remove(&id_str);
+                debug!(id = %id_str, "evicted disconnected peripheral from cache");
+                return None;
+            }
             _ => return None,
         };
         let peripheral = self.adapter.peripheral(&periph_id).await.ok()?;
@@ -389,30 +396,31 @@ impl BleScanner for BtleplugScanner {
     }
 
     async fn connect(&self, id: &DeviceId) -> Result<Box<dyn BleConnection>, Joy2Error> {
-        let peripheral = {
-            let cache = self.peripherals.lock().expect("peripherals mutex poisoned");
-            cache.get(id.as_str()).cloned()
-        };
+        let peripheral = resolve_peripheral(
+            &self.peripherals,
+            id.as_str(),
+            |p| p.id(),
+            |p| p.id().to_string(),
+            |pid| {
+                let adapter = self.adapter.clone();
+                async move { adapter.peripheral(&pid).await }
+            },
+            || async { self.adapter.peripherals().await.map_err(map_btleplug_err) },
+        )
+        .await?;
 
-        let peripheral = match peripheral {
-            Some(p) => p,
-            None => {
-                // Fallback lookup in adapter cache if caller already had a DeviceId.
-                let all = self.adapter.peripherals().await.map_err(map_btleplug_err)?;
-                all.into_iter()
-                    .find(|p| p.id().to_string() == id.as_str())
-                    .ok_or_else(|| Joy2Error::DeviceNotFound(id.to_string()))?
-            }
-        };
-
-        peripheral
-            .connect_with_timeout(CONNECT_TIMEOUT)
-            .await
-            .map_err(map_btleplug_err)?;
+        connect_or_evict(&self.peripherals, id.as_str(), || async {
+            peripheral
+                .connect_with_timeout(CONNECT_TIMEOUT)
+                .await
+                .map_err(map_btleplug_err)
+        })
+        .await?;
 
         Ok(Box::new(BtleplugConnection {
             adapter: self.adapter.clone(),
             peripheral,
+            peripherals: Arc::clone(&self.peripherals),
             characteristics: HashMap::new(),
         }))
     }
@@ -422,6 +430,7 @@ impl BleScanner for BtleplugScanner {
 pub struct BtleplugConnection {
     adapter: Adapter,
     peripheral: Peripheral,
+    peripherals: Arc<Mutex<HashMap<String, Peripheral>>>,
     characteristics: HashMap<Uuid, BtleCharacteristic>,
 }
 
@@ -519,8 +528,94 @@ impl BleConnection for BtleplugConnection {
     }
 
     async fn disconnect(&mut self) -> Result<(), Joy2Error> {
-        self.peripheral.disconnect().await.map_err(map_btleplug_err)
+        let id = self.peripheral.id().to_string();
+        let peripheral = &self.peripheral;
+        disconnect_and_evict(&self.peripherals, &id, || async {
+            peripheral.disconnect().await.map_err(map_btleplug_err)
+        })
+        .await
     }
+}
+
+fn evict_cached_peripheral<P>(cache: &Mutex<HashMap<String, P>>, id: &str) -> bool {
+    cache
+        .lock()
+        .expect("peripherals mutex poisoned")
+        .remove(id)
+        .is_some()
+}
+
+async fn resolve_peripheral<P, K, E, LookupFut, LookupFn, ListFut, ListFn>(
+    cache: &Mutex<HashMap<String, P>>,
+    id: &str,
+    key_of: impl Fn(&P) -> K,
+    id_string_of: impl Fn(&P) -> String,
+    mut lookup_by_key: LookupFn,
+    list_all: ListFn,
+) -> Result<P, Joy2Error>
+where
+    P: Clone,
+    LookupFn: FnMut(K) -> LookupFut,
+    LookupFut: Future<Output = Result<P, E>>,
+    ListFn: FnOnce() -> ListFut,
+    ListFut: Future<Output = Result<Vec<P>, Joy2Error>>,
+{
+    let cached_key = {
+        let guard = cache.lock().expect("peripherals mutex poisoned");
+        guard.get(id).map(&key_of)
+    };
+
+    if let Some(key) = cached_key {
+        match lookup_by_key(key).await {
+            Ok(fresh) => {
+                let mut guard = cache.lock().expect("peripherals mutex poisoned");
+                guard.insert(id.to_owned(), fresh.clone());
+                return Ok(fresh);
+            }
+            Err(_) => {
+                evict_cached_peripheral(cache, id);
+            }
+        }
+    }
+
+    let all = list_all().await?;
+    if let Some(found) = all.into_iter().find(|p| id_string_of(p) == id) {
+        let mut guard = cache.lock().expect("peripherals mutex poisoned");
+        guard.insert(id.to_owned(), found.clone());
+        return Ok(found);
+    }
+
+    Err(Joy2Error::DeviceNotFound(id.to_owned()))
+}
+
+async fn connect_or_evict<P, F, Fut>(
+    cache: &Mutex<HashMap<String, P>>,
+    id: &str,
+    connect_op: F,
+) -> Result<(), Joy2Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), Joy2Error>>,
+{
+    let res = connect_op().await;
+    if res.is_err() {
+        evict_cached_peripheral(cache, id);
+    }
+    res
+}
+
+async fn disconnect_and_evict<P, F, Fut>(
+    cache: &Mutex<HashMap<String, P>>,
+    id: &str,
+    disconnect_op: F,
+) -> Result<(), Joy2Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), Joy2Error>>,
+{
+    let res = disconnect_op().await;
+    evict_cached_peripheral(cache, id);
+    res
 }
 
 fn map_char_props(flags: CharPropFlags) -> CharProperties {
@@ -562,6 +657,7 @@ fn map_btleplug_err(err: btleplug::Error) -> Joy2Error {
     }
 }
 
+<<<<<<< HEAD
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LinkEvent<Id> {
     DeviceDisconnected(Id),
@@ -670,7 +766,7 @@ where
 mod tests {
     use super::*;
     use std::pin::Pin;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tokio::sync::{broadcast, mpsc};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1508,5 +1604,189 @@ mod tests {
             .await
             .expect("stream should terminate promptly on disconnect after burst of other events");
         assert_eq!(res, None);
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FakePeripheral {
+        id: String,
+        generation: u32,
+    }
+
+    #[tokio::test]
+    async fn disconnect_evicts_cached_peripheral_on_ok_and_error() {
+        let cache = Mutex::new(HashMap::from([
+            (
+                "dev-ok".to_owned(),
+                FakePeripheral {
+                    id: "dev-ok".to_owned(),
+                    generation: 1,
+                },
+            ),
+            (
+                "dev-err".to_owned(),
+                FakePeripheral {
+                    id: "dev-err".to_owned(),
+                    generation: 1,
+                },
+            ),
+            (
+                "dev-other".to_owned(),
+                FakePeripheral {
+                    id: "dev-other".to_owned(),
+                    generation: 1,
+                },
+            ),
+        ]));
+
+        let ok_res = disconnect_and_evict(&cache, "dev-ok", || async { Ok(()) }).await;
+        assert!(ok_res.is_ok());
+
+        let err_res = disconnect_and_evict(&cache, "dev-err", || async {
+            Err(Joy2Error::Transport("already disconnected".into()))
+        })
+        .await;
+        assert!(matches!(err_res, Err(Joy2Error::Transport(_))));
+
+        let guard = cache.lock().expect("cache mutex poisoned");
+        assert!(!guard.contains_key("dev-ok"));
+        assert!(!guard.contains_key("dev-err"));
+        assert!(guard.contains_key("dev-other"));
+    }
+
+    #[tokio::test]
+    async fn resolve_peripheral_replaces_cached_entry_with_fresh_handle() {
+        let cache = Mutex::new(HashMap::from([(
+            "dev-1".to_owned(),
+            FakePeripheral {
+                id: "dev-1".to_owned(),
+                generation: 1,
+            },
+        )]));
+        let list_called = AtomicBool::new(false);
+
+        let resolved = resolve_peripheral(
+            &cache,
+            "dev-1",
+            |p| p.id.clone(),
+            |p| p.id.clone(),
+            |key| async move {
+                assert_eq!(key, "dev-1");
+                Ok::<_, ()>(FakePeripheral {
+                    id: "dev-1".to_owned(),
+                    generation: 2,
+                })
+            },
+            || {
+                list_called.store(true, Ordering::SeqCst);
+                async { Ok(Vec::new()) }
+            },
+        )
+        .await
+        .expect("fresh peripheral handle should resolve");
+
+        assert_eq!(resolved.generation, 2);
+        assert!(!list_called.load(Ordering::SeqCst));
+        let guard = cache.lock().expect("cache mutex poisoned");
+        assert_eq!(guard.get("dev-1").map(|p| p.generation), Some(2));
+    }
+
+    #[tokio::test]
+    async fn resolve_peripheral_evicts_stale_entry_when_adapter_drops_it() {
+        let cache = Mutex::new(HashMap::from([(
+            "dev-1".to_owned(),
+            FakePeripheral {
+                id: "dev-1".to_owned(),
+                generation: 1,
+            },
+        )]));
+
+        let err = resolve_peripheral(
+            &cache,
+            "dev-1",
+            |p| p.id.clone(),
+            |p| p.id.clone(),
+            |_| async { Err::<FakePeripheral, _>(()) },
+            || async { Ok(Vec::new()) },
+        )
+        .await
+        .expect_err("dropped peripheral should fail with DeviceNotFound");
+
+        assert!(matches!(err, Joy2Error::DeviceNotFound(ref id) if id == "dev-1"));
+        assert!(
+            !cache
+                .lock()
+                .expect("cache mutex poisoned")
+                .contains_key("dev-1")
+        );
+
+        // When adapter.peripheral(&id) fails but adapter.peripherals() has a fresh handle,
+        // resolve_peripheral falls back to list_all and caches the fresh handle.
+        cache.lock().expect("cache mutex poisoned").insert(
+            "dev-1".to_owned(),
+            FakePeripheral {
+                id: "dev-1".to_owned(),
+                generation: 1,
+            },
+        );
+        let resolved = resolve_peripheral(
+            &cache,
+            "dev-1",
+            |p| p.id.clone(),
+            |p| p.id.clone(),
+            |_| async { Err::<FakePeripheral, _>(()) },
+            || async {
+                Ok(vec![FakePeripheral {
+                    id: "dev-1".to_owned(),
+                    generation: 3,
+                }])
+            },
+        )
+        .await
+        .expect("fallback adapter list should provide fresh handle");
+
+        assert_eq!(resolved.generation, 3);
+        assert_eq!(
+            cache
+                .lock()
+                .expect("cache mutex poisoned")
+                .get("dev-1")
+                .map(|p| p.generation),
+            Some(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_or_evict_removes_entry_only_on_failure() {
+        let cache = Mutex::new(HashMap::from([
+            (
+                "dev-keep".to_owned(),
+                FakePeripheral {
+                    id: "dev-keep".to_owned(),
+                    generation: 1,
+                },
+            ),
+            (
+                "dev-drop".to_owned(),
+                FakePeripheral {
+                    id: "dev-drop".to_owned(),
+                    generation: 1,
+                },
+            ),
+        ]));
+
+        let ok_res = connect_or_evict(&cache, "dev-keep", || async { Ok(()) }).await;
+        assert!(ok_res.is_ok());
+
+        let err_res = connect_or_evict(&cache, "dev-drop", || async {
+            Err(Joy2Error::Transport(
+                "Peripheral no longer available".into(),
+            ))
+        })
+        .await;
+        assert!(matches!(err_res, Err(Joy2Error::Transport(_))));
+
+        let guard = cache.lock().expect("cache mutex poisoned");
+        assert!(guard.contains_key("dev-keep"));
+        assert!(!guard.contains_key("dev-drop"));
     }
 }
