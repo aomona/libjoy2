@@ -11,13 +11,14 @@ use btleplug::api::{
     Central, CentralEvent, CentralState, CharPropFlags, Characteristic as BtleCharacteristic,
     Manager as _, Peripheral as _, ScanFilter as BtleScanFilter, WriteType,
 };
-use btleplug::platform::{Adapter, Manager, Peripheral};
+use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures::{Stream, StreamExt};
 use joy2_protocol::{AdvertisementInfo, DeviceKind, classify_advertisement};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tracing::{debug, trace};
 use uuid::Uuid;
 
@@ -410,6 +411,7 @@ impl BleScanner for BtleplugScanner {
             .map_err(map_btleplug_err)?;
 
         Ok(Box::new(BtleplugConnection {
+            adapter: self.adapter.clone(),
             peripheral,
             characteristics: HashMap::new(),
         }))
@@ -418,6 +420,7 @@ impl BleScanner for BtleplugScanner {
 
 /// Active GATT connection wrapping a `btleplug` [`Peripheral`].
 pub struct BtleplugConnection {
+    adapter: Adapter,
     peripheral: Peripheral,
     characteristics: HashMap<Uuid, BtleCharacteristic>,
 }
@@ -467,16 +470,31 @@ impl BleConnection for BtleplugConnection {
     }
 
     async fn notifications(&mut self) -> Result<NotificationStream, Joy2Error> {
-        let stream = self
+        // Subscribe to adapter events before checking connection state so a disconnect
+        // racing with setup is not missed.
+        let events = self.adapter.events().await.map_err(map_btleplug_err)?;
+        let notif_stream = self
             .peripheral
             .notifications()
             .await
             .map_err(map_btleplug_err)?;
-        let mapped = stream.map(|notif| NotificationPacket {
+
+        let is_connected = self.peripheral.is_connected().await;
+        let adapter_state = self.adapter.adapter_state().await;
+
+        let mapped_notifs = notif_stream.map(|notif| NotificationPacket {
             characteristic: notif.uuid,
             payload: notif.value,
         });
-        Ok(Box::pin(mapped))
+        let link_events = events.map(map_central_event);
+
+        Ok(build_notification_stream(
+            is_connected,
+            adapter_state,
+            self.peripheral.id(),
+            mapped_notifs,
+            link_events,
+        ))
     }
 
     async fn write(
@@ -544,11 +562,118 @@ fn map_btleplug_err(err: btleplug::Error) -> Joy2Error {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinkEvent<Id> {
+    DeviceDisconnected(Id),
+    AdapterPoweredOff,
+    Other,
+}
+
+fn map_central_event(event: CentralEvent) -> LinkEvent<PeripheralId> {
+    match event {
+        CentralEvent::DeviceDisconnected(id) => LinkEvent::DeviceDisconnected(id),
+        CentralEvent::StateUpdate(CentralState::PoweredOff) => LinkEvent::AdapterPoweredOff,
+        _ => LinkEvent::Other,
+    }
+}
+
+fn is_link_already_down<E1, E2>(
+    is_connected: &Result<bool, E1>,
+    adapter_state: &Result<CentralState, E2>,
+) -> bool {
+    !matches!(is_connected, Ok(true)) || matches!(adapter_state, Ok(CentralState::PoweredOff))
+}
+
+fn build_notification_stream<Id, NS, ES, E1, E2>(
+    is_connected: Result<bool, E1>,
+    adapter_state: Result<CentralState, E2>,
+    target_id: Id,
+    notif_stream: NS,
+    link_events: ES,
+) -> NotificationStream
+where
+    Id: PartialEq + Send + 'static,
+    NS: Stream<Item = NotificationPacket> + Send + 'static,
+    ES: Stream<Item = LinkEvent<Id>> + Send + 'static,
+{
+    if is_link_already_down(&is_connected, &adapter_state) {
+        debug!(
+            connected = matches!(is_connected, Ok(true)),
+            powered_off = matches!(adapter_state, Ok(CentralState::PoweredOff)),
+            "BLE link already down before watching notifications; returning empty stream"
+        );
+        return Box::pin(futures::stream::empty());
+    }
+    watch_notifications_with_link_events(target_id, notif_stream, link_events)
+}
+
+fn watch_notifications_with_link_events<Id, NS, ES>(
+    target_id: Id,
+    notif_stream: NS,
+    link_events: ES,
+) -> NotificationStream
+where
+    Id: PartialEq + Send + 'static,
+    NS: Stream<Item = NotificationPacket> + Send + 'static,
+    ES: Stream<Item = LinkEvent<Id>> + Send + 'static,
+{
+    let (disconnect_tx, disconnect_rx) = oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    // Continuously drain adapter events in a lightweight background task so btleplug's
+    // 16-slot broadcast::channel in AdapterManager does not lag while the actor is busy
+    // (for example, during command-pacing sleeps).
+    tokio::spawn(async move {
+        tokio::pin!(link_events);
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                maybe_ev = link_events.next() => {
+                    match maybe_ev {
+                        Some(LinkEvent::DeviceDisconnected(id)) if id == target_id => {
+                            debug!("BLE peripheral disconnected; terminating notification stream");
+                            let _ = disconnect_tx.send(());
+                            break;
+                        }
+                        Some(LinkEvent::AdapterPoweredOff) => {
+                            debug!("BLE adapter powered off; terminating notification stream");
+                            let _ = disconnect_tx.send(());
+                            break;
+                        }
+                        Some(LinkEvent::DeviceDisconnected(_) | LinkEvent::Other) => {}
+                        None => {
+                            debug!("BLE adapter event stream closed; terminating notification stream");
+                            let _ = disconnect_tx.send(());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let notif_stream = Box::pin(notif_stream);
+    Box::pin(futures::stream::unfold(
+        (notif_stream, disconnect_rx, stop_tx),
+        |(mut notif_stream, mut disconnect_rx, stop_tx)| async move {
+            tokio::select! {
+                _ = &mut disconnect_rx => None,
+                maybe_pkt = notif_stream.next() => {
+                    maybe_pkt.map(|pkt| (pkt, (notif_stream, disconnect_rx, stop_tx)))
+                }
+            }
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
+    use tokio::sync::{broadcast, mpsc};
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(1);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum AdapterOp {
@@ -1133,5 +1258,255 @@ mod tests {
         drop(final_stream);
         await_done(final_done_rx).await;
         assert!(!adapter.is_scanning());
+    }
+
+    fn unbounded_stream<T: Send + 'static>(
+        rx: mpsc::UnboundedReceiver<T>,
+    ) -> impl Stream<Item = T> + Send {
+        futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        })
+    }
+
+    fn test_packet(byte: u8) -> NotificationPacket {
+        NotificationPacket {
+            characteristic: Uuid::from_u128(0x1234),
+            payload: vec![byte],
+        }
+    }
+
+    #[tokio::test]
+    async fn notifications_pass_through_unrelated_link_events() {
+        assert_eq!(
+            map_central_event(CentralEvent::StateUpdate(CentralState::PoweredOff)),
+            LinkEvent::AdapterPoweredOff
+        );
+        assert_eq!(
+            map_central_event(CentralEvent::StateUpdate(CentralState::PoweredOn)),
+            LinkEvent::Other
+        );
+        assert_eq!(
+            map_central_event(CentralEvent::StateUpdate(CentralState::Unknown)),
+            LinkEvent::Other
+        );
+
+        let (notif_tx, notif_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+
+        let mut stream = watch_notifications_with_link_events(
+            1u64,
+            unbounded_stream(notif_rx),
+            unbounded_stream(event_rx),
+        );
+
+        let pkt1 = test_packet(1);
+        let pkt2 = test_packet(2);
+
+        event_tx.send(LinkEvent::Other).unwrap();
+        tokio::task::yield_now().await;
+        notif_tx.send(pkt1.clone()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(TEST_TIMEOUT, stream.next())
+                .await
+                .unwrap(),
+            Some(pkt1)
+        );
+
+        event_tx.send(LinkEvent::DeviceDisconnected(2)).unwrap();
+        tokio::task::yield_now().await;
+        notif_tx.send(pkt2.clone()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(TEST_TIMEOUT, stream.next())
+                .await
+                .unwrap(),
+            Some(pkt2)
+        );
+
+        drop(notif_tx);
+        assert_eq!(
+            tokio::time::timeout(TEST_TIMEOUT, stream.next())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn device_disconnected_for_target_terminates_pending_notifications() {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let mut stream = watch_notifications_with_link_events(
+            42u64,
+            futures::stream::pending::<NotificationPacket>(),
+            unbounded_stream(event_rx),
+        );
+
+        let next_task = tokio::spawn(async move { stream.next().await });
+        tokio::task::yield_now().await;
+
+        event_tx.send(LinkEvent::DeviceDisconnected(42)).unwrap();
+        let res = tokio::time::timeout(TEST_TIMEOUT, next_task)
+            .await
+            .expect("stream.next() should wake on target disconnect")
+            .unwrap();
+        assert_eq!(res, None);
+    }
+
+    #[tokio::test]
+    async fn adapter_powered_off_terminates_pending_notifications() {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let mut stream = watch_notifications_with_link_events(
+            42u64,
+            futures::stream::pending::<NotificationPacket>(),
+            unbounded_stream(event_rx),
+        );
+
+        let next_task = tokio::spawn(async move { stream.next().await });
+        tokio::task::yield_now().await;
+
+        event_tx.send(LinkEvent::AdapterPoweredOff).unwrap();
+        let res = tokio::time::timeout(TEST_TIMEOUT, next_task)
+            .await
+            .expect("stream.next() should wake on adapter power-off")
+            .unwrap();
+        assert_eq!(res, None);
+    }
+
+    #[tokio::test]
+    async fn closed_link_events_stream_terminates_pending_notifications() {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let mut stream = watch_notifications_with_link_events(
+            42u64,
+            futures::stream::pending::<NotificationPacket>(),
+            unbounded_stream(event_rx),
+        );
+
+        let next_task = tokio::spawn(async move { stream.next().await });
+        tokio::task::yield_now().await;
+
+        drop(event_tx);
+        let res = tokio::time::timeout(TEST_TIMEOUT, next_task)
+            .await
+            .expect("stream.next() should wake when link event stream closes")
+            .unwrap();
+        assert_eq!(res, None);
+    }
+
+    #[tokio::test]
+    async fn pre_disconnected_check_returns_empty_stream_immediately() {
+        let pkt = test_packet(9);
+
+        let down_cases: [(Result<bool, ()>, Result<CentralState, ()>); 3] = [
+            (Ok(false), Ok(CentralState::PoweredOn)),
+            (Err(()), Ok(CentralState::PoweredOn)),
+            (Ok(true), Ok(CentralState::PoweredOff)),
+        ];
+
+        for (is_connected, adapter_state) in down_cases {
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let mut stream = build_notification_stream(
+                is_connected,
+                adapter_state,
+                1u64,
+                futures::stream::iter([pkt.clone()]),
+                unbounded_stream(event_rx),
+            );
+            assert!(event_tx.is_closed());
+            assert_eq!(
+                tokio::time::timeout(TEST_TIMEOUT, stream.next())
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+
+        let live_states: [Result<CentralState, ()>; 2] = [Ok(CentralState::Unknown), Err(())];
+        for adapter_state in live_states {
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let mut stream = build_notification_stream(
+                Ok::<bool, ()>(true),
+                adapter_state,
+                1u64,
+                futures::stream::iter([pkt.clone()]),
+                unbounded_stream(event_rx),
+            );
+            assert!(!event_tx.is_closed());
+            assert_eq!(
+                tokio::time::timeout(TEST_TIMEOUT, stream.next())
+                    .await
+                    .unwrap(),
+                Some(pkt.clone())
+            );
+            drop(stream);
+            tokio::time::timeout(TEST_TIMEOUT, event_tx.closed())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_notification_stream_stops_background_watcher_task() {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let stream = watch_notifications_with_link_events(
+            1u64,
+            futures::stream::pending::<NotificationPacket>(),
+            unbounded_stream(event_rx),
+        );
+
+        assert!(!event_tx.is_closed());
+        drop(stream);
+        tokio::time::timeout(TEST_TIMEOUT, event_tx.closed())
+            .await
+            .expect("watcher task should exit when NotificationStream is dropped");
+
+        let (notif_tx, notif_rx) = mpsc::unbounded_channel::<NotificationPacket>();
+        let (event_tx2, event_rx2) = mpsc::unbounded_channel();
+        let mut stream2 = watch_notifications_with_link_events(
+            1u64,
+            unbounded_stream(notif_rx),
+            unbounded_stream(event_rx2),
+        );
+
+        drop(notif_tx);
+        assert_eq!(
+            tokio::time::timeout(TEST_TIMEOUT, stream2.next())
+                .await
+                .unwrap(),
+            None
+        );
+        tokio::time::timeout(TEST_TIMEOUT, event_tx2.closed())
+            .await
+            .expect("watcher task should exit when notification stream ends naturally");
+    }
+
+    #[tokio::test]
+    async fn background_watcher_drains_bounded_broadcast_without_lag() {
+        let (event_tx, event_rx) = broadcast::channel::<LinkEvent<u64>>(16);
+        let event_stream = futures::stream::unfold(event_rx, |mut rx| async move {
+            match rx.recv().await {
+                Ok(item) => Some((item, rx)),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    panic!("watcher lagged by {n} events while draining 16-slot broadcast channel")
+                }
+                Err(broadcast::error::RecvError::Closed) => None,
+            }
+        });
+
+        let mut stream = watch_notifications_with_link_events(
+            7u64,
+            futures::stream::pending::<NotificationPacket>(),
+            event_stream,
+        );
+
+        // Send more than the 16-slot buffer before polling NotificationStream at all.
+        for _ in 0..32 {
+            event_tx.send(LinkEvent::Other).unwrap();
+            tokio::task::yield_now().await;
+        }
+        event_tx.send(LinkEvent::DeviceDisconnected(7)).unwrap();
+
+        let res = tokio::time::timeout(TEST_TIMEOUT, stream.next())
+            .await
+            .expect("stream should terminate promptly on disconnect after burst of other events");
+        assert_eq!(res, None);
     }
 }
