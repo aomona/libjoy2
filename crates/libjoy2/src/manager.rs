@@ -306,6 +306,7 @@ impl<T: Transport> Joy2Manager<T> {
                     conn.as_mut(),
                     mask,
                     config.feature_activation_delay,
+                    config.write_timeout,
                 )
                 .await?;
             }
@@ -317,7 +318,7 @@ impl<T: Transport> Joy2Manager<T> {
         let (kind, input_uuid, has_command_response, has_headset_input) = match init {
             Ok(v) => v,
             Err(err) => {
-                let _ = conn.disconnect().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.disconnect()).await;
                 return Err(err);
             }
         };

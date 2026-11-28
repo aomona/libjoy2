@@ -208,6 +208,17 @@ impl Controller {
         self.event_tx.subscribe()
     }
 
+    /// Returns `true` if the underlying controller actor task has terminated.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.cmd_tx.is_closed()
+    }
+
+    /// Waits until the underlying controller actor task has terminated.
+    pub async fn closed(&self) {
+        self.cmd_tx.closed().await;
+    }
+
     /// Writes raw bytes to a GATT characteristic through the serialized actor command queue.
     pub async fn send_raw_command(
         &self,

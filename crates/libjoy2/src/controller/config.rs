@@ -278,6 +278,10 @@ const fn default_command_write_pacing() -> Duration {
     Duration::from_millis(50)
 }
 
+const fn default_write_timeout() -> Duration {
+    Duration::from_secs(3)
+}
+
 /// Configuration for connecting and driving a [`crate::Controller`].
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -302,6 +306,11 @@ pub struct ControllerConfig {
     /// LED + haptic + SPI) from colliding inside the same OS BLE connection interval.
     #[cfg_attr(feature = "serde", serde(default = "default_command_write_pacing"))]
     pub command_write_pacing: Duration,
+    /// Maximum duration to wait for a single GATT write before treating the TX pipeline as
+    /// stalled/disconnected (default `3 s`). Setting `Duration::ZERO` disables the actor-level
+    /// write timeout (transport-level timeouts still apply).
+    #[cfg_attr(feature = "serde", serde(default = "default_write_timeout"))]
+    pub write_timeout: Duration,
 }
 
 impl Default for ControllerConfig {
@@ -317,6 +326,7 @@ impl Default for ControllerConfig {
             initial_led_pattern: None,
             keepalive_led_interval: None,
             command_write_pacing: default_command_write_pacing(),
+            write_timeout: default_write_timeout(),
         }
     }
 }
@@ -488,6 +498,16 @@ impl ControllerConfig {
         self.command_write_pacing = pacing;
         self
     }
+
+    /// Sets the per-write GATT timeout enforced by the controller actor (default `3 s`).
+    ///
+    /// Setting `Duration::ZERO` disables the actor-level write timeout (transport-level timeouts
+    /// still apply).
+    #[must_use]
+    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = timeout;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -532,6 +552,16 @@ mod tests {
 
         let all = ControllerConfig::default().with_all_sensors();
         assert_eq!(all.feature_mask, Some(FeatureMask::ALL));
+        assert_eq!(
+            ControllerConfig::default().write_timeout,
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            ControllerConfig::default()
+                .with_write_timeout(Duration::from_millis(250))
+                .write_timeout,
+            Duration::from_millis(250)
+        );
     }
 
     #[test]

@@ -19,11 +19,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVER_SERVICES_TIMEOUT: Duration = Duration::from_secs(10);
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+const NOTIFICATIONS_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const IS_CONNECTED_TIMEOUT: Duration = Duration::from_secs(2);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Cross-platform BLE transport backed by [`btleplug`].
 #[derive(Debug, Default, Clone)]
@@ -472,24 +477,86 @@ impl BleConnection for BtleplugConnection {
                 "characteristic {char_uuid} not found (call discover_gatt first)"
             ))
         })?;
-        self.peripheral
-            .subscribe(ch)
-            .await
-            .map_err(|err| Joy2Error::HandshakeFailed(format!("subscribe {char_uuid}: {err}")))
+        match tokio::time::timeout(SUBSCRIBE_TIMEOUT, self.peripheral.subscribe(ch)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                let raw = err.to_string();
+                let mapped = map_btleplug_err(err);
+                if matches!(mapped, Joy2Error::Disconnected(_)) {
+                    evict_cached_peripheral(&self.peripherals, &self.peripheral.id().to_string());
+                    Err(mapped)
+                } else {
+                    Err(Joy2Error::HandshakeFailed(format!(
+                        "subscribe {char_uuid}: {raw}"
+                    )))
+                }
+            }
+            Err(_) => {
+                let id = self.peripheral.id().to_string();
+                evict_cached_peripheral(&self.peripherals, &id);
+                warn!(
+                    id = %id,
+                    char = %char_uuid,
+                    timeout = ?SUBSCRIBE_TIMEOUT,
+                    "GATT subscribe timed out; evicted cached peripheral"
+                );
+                Err(Joy2Error::Timeout(format!(
+                    "subscribe {char_uuid} timed out after {SUBSCRIBE_TIMEOUT:?}"
+                )))
+            }
+        }
     }
 
     async fn notifications(&mut self) -> Result<NotificationStream, Joy2Error> {
         // Subscribe to adapter events before checking connection state so a disconnect
         // racing with setup is not missed.
-        let events = self.adapter.events().await.map_err(map_btleplug_err)?;
-        let notif_stream = self
-            .peripheral
-            .notifications()
+        let events = tokio::time::timeout(NOTIFICATIONS_TIMEOUT, self.adapter.events())
             .await
+            .map_err(|_| {
+                Joy2Error::Timeout(format!(
+                    "adapter events subscription timed out after {NOTIFICATIONS_TIMEOUT:?}"
+                ))
+            })?
             .map_err(map_btleplug_err)?;
+        let notif_stream = match tokio::time::timeout(
+            NOTIFICATIONS_TIMEOUT,
+            self.peripheral.notifications(),
+        )
+        .await
+        {
+            Ok(res) => res.map_err(map_btleplug_err)?,
+            Err(_) => {
+                let id = self.peripheral.id().to_string();
+                evict_cached_peripheral(&self.peripherals, &id);
+                warn!(
+                    id = %id,
+                    timeout = ?NOTIFICATIONS_TIMEOUT,
+                    "notifications() timed out; evicted cached peripheral"
+                );
+                return Err(Joy2Error::Timeout(format!(
+                    "peripheral notifications timed out after {NOTIFICATIONS_TIMEOUT:?}"
+                )));
+            }
+        };
 
-        let is_connected = self.peripheral.is_connected().await;
-        let adapter_state = self.adapter.adapter_state().await;
+        let is_connected = match tokio::time::timeout(
+            IS_CONNECTED_TIMEOUT,
+            self.peripheral.is_connected(),
+        )
+        .await
+        {
+            Ok(res) => res.map_err(map_btleplug_err),
+            Err(_) => Err(Joy2Error::Timeout(format!(
+                "is_connected timed out after {IS_CONNECTED_TIMEOUT:?}"
+            ))),
+        };
+        let adapter_state =
+            match tokio::time::timeout(IS_CONNECTED_TIMEOUT, self.adapter.adapter_state()).await {
+                Ok(res) => res.map_err(map_btleplug_err),
+                Err(_) => Err(Joy2Error::Timeout(format!(
+                    "adapter_state timed out after {IS_CONNECTED_TIMEOUT:?}"
+                ))),
+            };
 
         let mapped_notifs = notif_stream.map(|notif| NotificationPacket {
             characteristic: notif.uuid,
@@ -526,44 +593,33 @@ impl BleConnection for BtleplugConnection {
             WriteMode::WithResponse => WriteType::WithResponse,
             WriteMode::WithoutResponse => WriteType::WithoutResponse,
         };
-        if let Err(err) = self.peripheral.write(ch, data, write_type).await {
-            let raw_msg = err.to_string();
-            let mapped = map_btleplug_err(err);
-            let result_err = if matches!(mapped, Joy2Error::Disconnected(_)) {
-                mapped
-            } else {
-                match self.peripheral.is_connected().await {
-                    Ok(false) => Joy2Error::Disconnected(raw_msg),
-                    Err(conn_err) => {
-                        let conn_mapped = map_btleplug_err(conn_err);
-                        if matches!(conn_mapped, Joy2Error::Disconnected(_)) {
-                            conn_mapped
-                        } else {
-                            mapped
-                        }
-                    }
-                    Ok(true) => mapped,
-                }
-            };
-            if matches!(result_err, Joy2Error::Disconnected(_)) {
-                evict_cached_peripheral(&self.peripherals, &self.peripheral.id().to_string());
-            }
-            return Err(result_err);
-        }
-        Ok(())
+        let id = self.peripheral.id().to_string();
+        write_with_timeout_and_evict(
+            &self.peripherals,
+            &id,
+            char_uuid,
+            mode,
+            WRITE_TIMEOUT,
+            IS_CONNECTED_TIMEOUT,
+            || self.peripheral.write(ch, data, write_type),
+            || self.peripheral.is_connected(),
+        )
+        .await
     }
 
     async fn is_connected(&self) -> Result<bool, Joy2Error> {
-        self.peripheral
-            .is_connected()
-            .await
-            .map_err(map_btleplug_err)
+        match tokio::time::timeout(IS_CONNECTED_TIMEOUT, self.peripheral.is_connected()).await {
+            Ok(res) => res.map_err(map_btleplug_err),
+            Err(_) => Err(Joy2Error::Timeout(format!(
+                "is_connected timed out after {IS_CONNECTED_TIMEOUT:?}"
+            ))),
+        }
     }
 
     async fn disconnect(&mut self) -> Result<(), Joy2Error> {
         let id = self.peripheral.id().to_string();
         let peripheral = &self.peripheral;
-        disconnect_and_evict(&self.peripherals, &id, || async {
+        disconnect_with_timeout_and_evict(&self.peripherals, &id, DISCONNECT_TIMEOUT, || async {
             peripheral.disconnect().await.map_err(map_btleplug_err)
         })
         .await
@@ -649,6 +705,96 @@ where
     let res = disconnect_op().await;
     evict_cached_peripheral(cache, id);
     res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_with_timeout_and_evict<P, WriteFut, IsConnFut>(
+    cache: &Mutex<HashMap<String, P>>,
+    id: &str,
+    char_uuid: Uuid,
+    mode: WriteMode,
+    write_timeout: Duration,
+    is_connected_timeout: Duration,
+    write_op: impl FnOnce() -> WriteFut,
+    is_connected_op: impl FnOnce() -> IsConnFut,
+) -> Result<(), Joy2Error>
+where
+    WriteFut: Future<Output = Result<(), btleplug::Error>>,
+    IsConnFut: Future<Output = Result<bool, btleplug::Error>>,
+{
+    match tokio::time::timeout(write_timeout, write_op()).await {
+        Ok(Ok(())) => Ok(()),
+        Err(_) => {
+            evict_cached_peripheral(cache, id);
+            warn!(
+                id = %id,
+                char = %char_uuid,
+                ?mode,
+                timeout = ?write_timeout,
+                "GATT write timed out; evicted cached peripheral"
+            );
+            let err = match mode {
+                WriteMode::WithoutResponse => Joy2Error::Disconnected(format!(
+                    "GATT write-without-response to {char_uuid} timed out after {write_timeout:?} (TX queue stalled)"
+                )),
+                WriteMode::WithResponse => Joy2Error::Timeout(format!(
+                    "GATT write-with-response to {char_uuid} timed out after {write_timeout:?}"
+                )),
+            };
+            Err(err)
+        }
+        Ok(Err(err)) => {
+            let raw_msg = err.to_string();
+            let mapped = map_btleplug_err(err);
+            let result_err = if matches!(mapped, Joy2Error::Disconnected(_)) {
+                mapped
+            } else {
+                match tokio::time::timeout(is_connected_timeout, is_connected_op()).await {
+                    Ok(Ok(false)) => Joy2Error::Disconnected(raw_msg),
+                    Err(_) => Joy2Error::Disconnected(format!(
+                        "{raw_msg} (is_connected timed out after {is_connected_timeout:?})"
+                    )),
+                    Ok(Err(conn_err)) => {
+                        let conn_mapped = map_btleplug_err(conn_err);
+                        if matches!(conn_mapped, Joy2Error::Disconnected(_)) {
+                            conn_mapped
+                        } else {
+                            mapped
+                        }
+                    }
+                    Ok(Ok(true)) => mapped,
+                }
+            };
+            if matches!(result_err, Joy2Error::Disconnected(_)) {
+                evict_cached_peripheral(cache, id);
+            }
+            Err(result_err)
+        }
+    }
+}
+
+async fn disconnect_with_timeout_and_evict<P, F, Fut>(
+    cache: &Mutex<HashMap<String, P>>,
+    id: &str,
+    timeout: Duration,
+    disconnect_op: F,
+) -> Result<(), Joy2Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), Joy2Error>>,
+{
+    disconnect_and_evict(cache, id, || async {
+        match tokio::time::timeout(timeout, disconnect_op()).await {
+            Ok(res) => res,
+            Err(_) => {
+                warn!(id = %id, ?timeout, "GATT disconnect timed out; evicting cached peripheral");
+                Err(Joy2Error::Timeout(format!(
+                    "disconnect {id} timed out after {timeout:?}"
+                )))
+            }
+        }
+    })
+    .await
 }
 
 fn map_char_props(flags: CharPropFlags) -> CharProperties {
@@ -1971,5 +2117,137 @@ mod tests {
             map_btleplug_err(btleplug::Error::DeviceNotFound),
             Joy2Error::DeviceNotFound(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn stalled_write_without_response_times_out_evicts_cache_and_returns_disconnected() {
+        let cache = Mutex::new(HashMap::from([(
+            "dev-stalled".to_owned(),
+            FakePeripheral {
+                id: "dev-stalled".to_owned(),
+                generation: 1,
+            },
+        )]));
+        let char_uuid = Uuid::from_u128(0x649d4ac9_0000_1000_8000_00805f9b34fb);
+        let err = write_with_timeout_and_evict(
+            &cache,
+            "dev-stalled",
+            char_uuid,
+            WriteMode::WithoutResponse,
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+            std::future::pending::<Result<(), btleplug::Error>>,
+            || async { Ok::<bool, btleplug::Error>(true) },
+        )
+        .await
+        .expect_err("stalled WriteWithoutResponse should fail with Disconnected");
+
+        assert!(
+            matches!(err, Joy2Error::Disconnected(ref msg) if msg.contains("TX queue stalled")),
+            "expected Disconnected(TX queue stalled), got {err:?}"
+        );
+        assert!(
+            !cache
+                .lock()
+                .expect("cache mutex poisoned")
+                .contains_key("dev-stalled")
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_write_with_response_times_out_and_evicts_cache() {
+        let cache = Mutex::new(HashMap::from([(
+            "dev-wresp".to_owned(),
+            FakePeripheral {
+                id: "dev-wresp".to_owned(),
+                generation: 1,
+            },
+        )]));
+        let char_uuid = Uuid::from_u128(0x649d4ac9_0000_1000_8000_00805f9b34fb);
+        let err = write_with_timeout_and_evict(
+            &cache,
+            "dev-wresp",
+            char_uuid,
+            WriteMode::WithResponse,
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+            std::future::pending::<Result<(), btleplug::Error>>,
+            || async { Ok::<bool, btleplug::Error>(true) },
+        )
+        .await
+        .expect_err("stalled WriteWithResponse should fail with Timeout");
+
+        assert!(
+            matches!(err, Joy2Error::Timeout(_)),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            !cache
+                .lock()
+                .expect("cache mutex poisoned")
+                .contains_key("dev-wresp")
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_is_connected_after_write_error_evicts_cache_and_returns_disconnected() {
+        let cache = Mutex::new(HashMap::from([(
+            "dev-isconn".to_owned(),
+            FakePeripheral {
+                id: "dev-isconn".to_owned(),
+                generation: 1,
+            },
+        )]));
+        let char_uuid = Uuid::from_u128(0x649d4ac9_0000_1000_8000_00805f9b34fb);
+        let err = write_with_timeout_and_evict(
+            &cache,
+            "dev-isconn",
+            char_uuid,
+            WriteMode::WithoutResponse,
+            Duration::from_millis(100),
+            Duration::from_millis(20),
+            || async { Err(btleplug::Error::RuntimeError("backend failure".into())) },
+            std::future::pending::<Result<bool, btleplug::Error>>,
+        )
+        .await
+        .expect_err("timed-out is_connected after write error should become Disconnected");
+
+        assert!(
+            matches!(err, Joy2Error::Disconnected(_)),
+            "expected Disconnected, got {err:?}"
+        );
+        assert!(
+            !cache
+                .lock()
+                .expect("cache mutex poisoned")
+                .contains_key("dev-isconn")
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_disconnect_times_out_and_still_evicts_cache() {
+        let cache = Mutex::new(HashMap::from([(
+            "dev-disc-timeout".to_owned(),
+            FakePeripheral {
+                id: "dev-disc-timeout".to_owned(),
+                generation: 1,
+            },
+        )]));
+        let err = disconnect_with_timeout_and_evict(
+            &cache,
+            "dev-disc-timeout",
+            Duration::from_millis(20),
+            std::future::pending::<Result<(), Joy2Error>>,
+        )
+        .await
+        .expect_err("stalled disconnect should fail with Timeout");
+
+        assert!(matches!(err, Joy2Error::Timeout(_)));
+        assert!(
+            !cache
+                .lock()
+                .expect("cache mutex poisoned")
+                .contains_key("dev-disc-timeout")
+        );
     }
 }
