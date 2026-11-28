@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.89"
@@ -65,6 +65,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = "1"
 
-joy2-protocol = { version = "0.1.2", path = "crates/joy2-protocol" }
-joy2-input = { version = "0.1.2", path = "crates/joy2-input" }
-libjoy2 = { version = "0.1.2", path = "crates/libjoy2" }
+joy2-protocol = { version = "0.2.0", path = "crates/joy2-protocol" }
+joy2-input = { version = "0.2.0", path = "crates/joy2-input" }
+libjoy2 = { version = "0.2.0", path = "crates/libjoy2" }

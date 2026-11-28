@@ -64,11 +64,11 @@ cargo add libjoy2
 cargo add tokio --features full
 ```
 
-または `Cargo.toml` に直接追記します（プロトコル層・入力処理エンジンだけを単独で使いたい場合は `joy2-protocol = "0.1"` / `joy2-input = "0.1"` も指定できます）：
+または `Cargo.toml` に直接追記します（プロトコル層・入力処理エンジンだけを単独で使いたい場合は `joy2-protocol = "0.2"` / `joy2-input = "0.2"` も指定できます）：
 
 ```toml
 [dependencies]
-libjoy2 = "0.1"
+libjoy2 = "0.2"
 tokio = { version = "1", features = ["full"] }
 ```
 

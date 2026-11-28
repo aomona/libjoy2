@@ -64,11 +64,11 @@ cargo add libjoy2
 cargo add tokio --features full
 ```
 
-Or add directly to `Cargo.toml` (you can also depend on `joy2-protocol = "0.1"` or `joy2-input = "0.1"` standalone if you don't need the async BLE layer):
+Or add directly to `Cargo.toml` (you can also depend on `joy2-protocol = "0.2"` or `joy2-input = "0.2"` standalone if you don't need the async BLE layer):
 
 ```toml
 [dependencies]
-libjoy2 = "0.1"
+libjoy2 = "0.2"
 tokio = { version = "1", features = ["full"] }
 ```
 
