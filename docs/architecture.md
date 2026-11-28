@@ -1,8 +1,8 @@
-# `libjoy2` 基本設計・アーキテクチャ設計書
+# `libjoy2` 基本設計・アーキテクチャ設計書（Joy-Con 2 / JoyCon2・Switch 2 BLE）
 
 - **ドキュメントバージョン**: `1.0`
-- **ベースライン要件**: [requirements.md](file:///Users/aobahibino/orca/projects/libjoy2/docs/requirements.md) (`1.0 (Baseline Confirmed)`)
-- **関連資料**: [protocol.md](file:///Users/aobahibino/orca/projects/libjoy2/docs/protocol.md)
+- **ベースライン要件**: [requirements.md](requirements.md) (`1.0 (Baseline Confirmed)`)
+- **関連資料**: [protocol.md](protocol.md)
 - **ライセンス**: `MIT OR Apache-2.0`
 
 ---
@@ -61,9 +61,10 @@ libjoy2/
     │       ├── manager.rs      # Joy2Manager（スキャン・デバイス管理・接続/クールダウン制御）
     │       ├── controller.rs   # Controller ハンドル（Snapshot + EventStream + コマンド送信）
     │       └── transport/
-    │           ├── mod.rs      # Transport / BleScanner / BleConnection トレイト
-    │           ├── btleplug.rs # Tier 1 (macOS/Windows/Linux) BLE 実装
-    │           └── mock.rs     # MockTransport / ReplayTransport（テスト・開発用）
+    │           ├── mod.rs           # Transport / BleScanner / BleConnection トレイト & DefaultTransport
+    │           ├── corebluetooth.rs # macOS ネイティブ CoreBluetooth 実装（単一シリアル GCD キュー）
+    │           ├── btleplug.rs      # Windows / Linux BLE 実装（macOS フォールバック兼比較用）
+    │           └── mock.rs          # MockTransport / ReplayTransport（テスト・開発用）
     ├── joy2-cli/               # 実機検証・診断・デモ用 CLI
     │   └── src/
     │       └── main.rs         # scan / probe / monitor サブコマンド
@@ -79,14 +80,15 @@ flowchart TD
     LIB --> PROTO["joy2-protocol (GATT / バイナリエンコード・デコード)"]
     LIB --> INPUT["joy2-input (汎用入力処理 & フェイルセーフ)"]
     INPUT --> PROTO
-    LIB --> BT["btleplug (macOS / Windows / Linux BLE)"]
+    LIB --> BT["CoreBluetooth (macOS) / btleplug (Windows / Linux)"]
 ```
 
 ### 2.3 Cargo Feature Flags 設計（`libjoy2`）
 
 | Feature 名 | デフォルト | 説明 | 導入フェーズ |
 |---|---|---|---|
-| `ble-btleplug` | **有効** | `btleplug` による macOS / Windows / Linux BLE バックエンドを有効化 | Phase 1 |
+| `ble-corebluetooth` | **有効** | macOS ネイティブ CoreBluetooth BLE バックエンドを有効化（macOS の `DefaultTransport`） | Phase 1 |
+| `ble-btleplug` | **有効** | `btleplug` による Windows / Linux BLE バックエンドを有効化（macOS フォールバック兼比較用） | Phase 1 |
 | `mock` | 無効（`dev-dependencies` 等） | `MockTransport` および `.jsonl` `ReplayTransport` を公開 API として利用可能化 | Phase 1 |
 | `serde` | 無効 | モデル型・キャリブレーション設定・`.jsonl` キャプチャ型の `Serialize`/`Deserialize` 実装 | Phase 1 |
 | `mouse` | 無効 | 光学マウスセンサーデコードおよび軸ロック・スライダー補助処理 | Phase 2 |

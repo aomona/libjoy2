@@ -8,12 +8,18 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Cross-platform Rust library for Nintendo Switch 2 Joy-Con 2 and Pro Controller 2 over BLE"
+description = "Cross-platform Rust library for Nintendo Switch 2 Joy-Con 2 (JoyCon2) and Pro Controller 2 over Bluetooth Low Energy (BLE)"
 exclude = ["tests/"]
 
 [features]
-default = ["ble-btleplug"]
+default = ["ble-corebluetooth", "ble-btleplug"]
 ble-btleplug = ["dep:btleplug"]
+ble-corebluetooth = [
+    "dep:dispatch2",
+    "dep:objc2",
+    "dep:objc2-core-bluetooth",
+    "dep:objc2-foundation",
+]
 serde = ["joy2-protocol/serde", "joy2-input/serde", "dep:serde", "dep:serde_json"]
 mock = ["serde"]
 nfc = ["joy2-protocol/nfc"]
@@ -32,6 +38,12 @@ uuid.workspace = true
 btleplug = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
+objc2-core-bluetooth = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
 
 [dev-dependencies]
 joy2-protocol = { workspace = true, features = ["serde"] }

@@ -2,8 +2,25 @@
 
 #[cfg(feature = "ble-btleplug")]
 pub mod btleplug;
+#[cfg(all(target_os = "macos", feature = "ble-corebluetooth"))]
+pub mod corebluetooth;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+
+/// Default platform BLE `Transport` used by `Joy2Manager::new`.
+///
+/// Uses native CoreBluetooth (`CoreBluetoothTransport`) on macOS when the
+/// `ble-corebluetooth` feature is enabled, and falls back to `BtleplugTransport`
+/// on Windows, Linux, or macOS builds with only `ble-btleplug`.
+#[cfg(all(target_os = "macos", feature = "ble-corebluetooth"))]
+pub type DefaultTransport = corebluetooth::CoreBluetoothTransport;
+
+/// Default platform BLE `Transport` used by `Joy2Manager::new`.
+#[cfg(all(
+    feature = "ble-btleplug",
+    not(all(target_os = "macos", feature = "ble-corebluetooth"))
+))]
+pub type DefaultTransport = btleplug::BtleplugTransport;
 
 use crate::error::Joy2Error;
 use async_trait::async_trait;

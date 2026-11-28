@@ -37,6 +37,8 @@ jobs:
           cargo check -p joy2-protocol --all-features
           cargo check -p joy2-input
           cargo check -p libjoy2 --no-default-features --all-targets
+          cargo check -p libjoy2 --no-default-features --features ble-btleplug --all-targets
+          cargo check -p libjoy2 --no-default-features --features ble-corebluetooth --all-targets
           cargo check -p libjoy2 --no-default-features --features nfc --all-targets
           cargo check -p libjoy2 --no-default-features --features experimental-audio --all-targets
 
@@ -44,6 +46,8 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --all-features -- -D warnings
           cargo clippy -p libjoy2 --no-default-features --all-targets -- -D warnings
+          cargo clippy -p libjoy2 --no-default-features --features ble-btleplug --all-targets -- -D warnings
+          cargo clippy -p libjoy2 --no-default-features --features ble-corebluetooth --all-targets -- -D warnings
           cargo clippy -p libjoy2 --no-default-features --features nfc --all-targets -- -D warnings
           cargo clippy -p libjoy2 --no-default-features --features experimental-audio --all-targets -- -D warnings
 

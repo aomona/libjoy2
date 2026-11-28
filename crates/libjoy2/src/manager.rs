@@ -3,8 +3,6 @@
 use crate::controller::{Controller, ControllerConfig, ControllerEvent, ReconnectFn};
 use crate::error::Joy2Error;
 use crate::hub::{HotplugConfig, HotplugEvent, HotplugWatcher};
-#[cfg(feature = "ble-btleplug")]
-use crate::transport::btleplug::BtleplugTransport;
 use crate::transport::{
     BleConnection, BleScanner, CharProperties, DeviceId, DiscoveredDevice, DiscoveryStream,
     GattProfile, ScanFilter, Transport,
@@ -23,7 +21,10 @@ use uuid::Uuid;
 
 const DEFAULT_CONNECT_COOLDOWN: Duration = Duration::from_millis(1_000);
 
-/// Entry point for discovering and connecting to Switch 2 controllers.
+/// Entry point for discovering and connecting to Nintendo Switch 2 controllers (Joy-Con 2 / Pro Controller 2).
+#[doc(alias = "joycon2")]
+#[doc(alias = "Joy-Con 2")]
+#[doc(alias = "switch2")]
 pub struct Joy2Manager<T: Transport> {
     transport: Arc<T>,
     scanner: Arc<AsyncMutex<Option<T::Scanner>>>,
@@ -32,11 +33,16 @@ pub struct Joy2Manager<T: Transport> {
     min_connect_cooldown: Duration,
 }
 
-#[cfg(feature = "ble-btleplug")]
-impl Joy2Manager<BtleplugTransport> {
-    /// Creates a [`Joy2Manager`] backed by the platform `btleplug` BLE transport.
+#[cfg(any(
+    feature = "ble-btleplug",
+    all(target_os = "macos", feature = "ble-corebluetooth")
+))]
+impl Joy2Manager<crate::transport::DefaultTransport> {
+    /// Creates a [`Joy2Manager`] backed by the platform's default BLE transport
+    /// (`CoreBluetoothTransport` on macOS when `ble-corebluetooth` is enabled,
+    /// or `BtleplugTransport` on Windows/Linux and `ble-btleplug`-only builds).
     pub async fn new() -> Result<Self, Joy2Error> {
-        let transport = BtleplugTransport::new();
+        let transport = crate::transport::DefaultTransport::new();
         let scanner = transport.scanner().await?;
         Ok(Self {
             transport: Arc::new(transport),

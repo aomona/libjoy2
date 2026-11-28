@@ -15,10 +15,9 @@ use joy2_protocol::{
     VendorResponseFrame, build_activate_features, build_set_feature_mask, build_spi_flash_read,
     decode_input_report, decode_procon2_headset_report,
 };
-use libjoy2::transport::btleplug::BtleplugTransport;
 use libjoy2::{
-    BleConnection, BleScanner, CharProperties, DiscoveredDevice, GattProfile, Joy2Error,
-    ScanFilter, Transport, WriteMode,
+    BleConnection, BleScanner, CharProperties, DefaultTransport, DiscoveredDevice, GattProfile,
+    Joy2Error, ScanFilter, Transport, WriteMode,
 };
 use std::collections::HashMap;
 use std::fs::File;
@@ -56,7 +55,7 @@ pub(crate) async fn cmd_scan(
     all: bool,
     host_only: bool,
 ) -> Result<(), Joy2Error> {
-    let transport = BtleplugTransport::new();
+    let transport = DefaultTransport::new();
     let mut scanner = transport.scanner().await?;
     let allowed_host = resolve_optional_host_filter(host_only && !all, None, None).await?;
     let filter = ScanFilter {
@@ -120,7 +119,7 @@ pub(crate) async fn cmd_probe(opts: ProbeOptions) -> Result<(), Joy2Error> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(Joy2Error::Transport)?;
 
-    let transport = BtleplugTransport::new();
+    let transport = DefaultTransport::new();
     let mut scanner = transport.scanner().await?;
     let filter = ScanFilter::new().with_include_all_ble(opts.id.is_some());
 

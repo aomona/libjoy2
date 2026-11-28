@@ -14,7 +14,7 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.89"
 repository = "https://github.com/aomona/libjoy2"
 readme = "README.md"
-keywords = ["nintendo", "switch2", "joycon", "bluetooth", "ble"]
+keywords = ["nintendo", "switch2", "joycon2", "joycon", "ble"]
 categories = ["hardware-support", "game-development"]
 
 [workspace.lints.rust]
@@ -25,8 +25,38 @@ async-trait = "0.1"
 bitflags = "2"
 btleplug = "0.13"
 clap = { version = "4", features = ["derive"] }
+dispatch2 = "0.3"
 futures = "0.3"
 hex = "0.4"
+objc2 = "0.6"
+objc2-core-bluetooth = { version = "0.3", default-features = false, features = [
+    "std",
+    "CBAdvertisementData",
+    "CBAttribute",
+    "CBCentralManager",
+    "CBCentralManagerConstants",
+    "CBCharacteristic",
+    "CBError",
+    "CBManager",
+    "CBPeer",
+    "CBPeripheral",
+    "CBService",
+    "CBUUID",
+    "bitflags",
+    "dispatch2",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSObject",
+    "NSString",
+    "NSUUID",
+    "NSValue",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

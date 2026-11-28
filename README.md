@@ -1,13 +1,13 @@
 **English** | [日本語](README.ja.md)
 
-# `libjoy2`
+# `libjoy2` — Rust BLE Library for Joy-Con 2 (JoyCon2) & Switch 2 Controllers
 
 [![Crates.io](https://img.shields.io/crates/v/libjoy2.svg)](https://crates.io/crates/libjoy2)
 [![Docs.rs](https://docs.rs/libjoy2/badge.svg)](https://docs.rs/libjoy2)
 [![CI](https://github.com/aomona/libjoy2/actions/workflows/ci.yml/badge.svg)](https://github.com/aomona/libjoy2/actions/workflows/ci.yml)
 [![License](https://img.shields.io/crates/l/libjoy2.svg)](LICENSE-MIT)
 
-Cross-platform Rust library and diagnostic CLI for communicating with Nintendo Switch 2 controllers (**Joy-Con 2 (L)**, **Joy-Con 2 (R)**, and **Pro Controller 2**) over Bluetooth Low Energy (BLE), delivering unified input events, sensor streams, and output control for desktop/creative tools (such as left-hand illustration controllers) and utilities.
+Cross-platform Rust library and diagnostic CLI for communicating with Nintendo Switch 2 **Joy-Con 2** (**JoyCon2** (L) / (R)) and **Pro Controller 2** over Bluetooth Low Energy (BLE), delivering unified input events, optical mouse tracking, 6-axis IMU sensor streams, and HD Rumble 2 output control for desktop/creative tools (such as left-hand illustration controllers) and utilities.
 
 > **Disclaimer & Trademarks**: This project is an unofficial open-source implementation and is not affiliated with Nintendo Co., Ltd. Nintendo Switch, Joy-Con, and Pro Controller are trademarks or registered trademarks of Nintendo Co., Ltd.
 
@@ -39,14 +39,15 @@ For byte layouts and the full hardware verification checklist, see [docs/protoco
 |---|---|---|
 | `joy2-protocol` | [crates/joy2-protocol](crates/joy2-protocol) | Pure protocol layer independent of `tokio` and OS BLE stacks (UUIDs, advertising classifier, binary decoders, command builders, SPI/NFC/Opus, `.jsonl` capture) |
 | `joy2-input` | [crates/joy2-input](crates/joy2-input) | Runtime-independent input engine (stick calibration, deadzones, dials, gestures, chords, optical mouse sliders, IMU attitude, failsafe tracker) |
-| `libjoy2` | [crates/libjoy2](crates/libjoy2) | `tokio` async runtime, `Transport` trait, `btleplug` / `Mock` backends, `Joy2Manager` / `Controller` / `ControllerHub` / `PairedJoyCon2` facade |
+| `libjoy2` | [crates/libjoy2](crates/libjoy2) | `tokio` async runtime, `Transport` trait, native macOS `CoreBluetooth` / `btleplug` / `Mock` backends, `Joy2Manager` / `Controller` / `ControllerHub` / `PairedJoyCon2` facade |
 | `joy2-cli` | [crates/joy2-cli](crates/joy2-cli) | Diagnostic CLI for scanning, GATT probing, `.jsonl` capture, live monitoring, SPI flash inspection, L+R pairing, and NFC/Audio probing |
 
 ### `libjoy2` Cargo Feature Flags
 
 | Feature | Default | Description |
 |---|---|---|
-| `ble-btleplug` | **Enabled** | Cross-platform macOS / Windows / Linux BLE backend via `btleplug` |
+| `ble-corebluetooth` | **Enabled** | Native macOS CoreBluetooth BLE backend running on a single serial dispatch queue (`DefaultTransport` on macOS) |
+| `ble-btleplug` | **Enabled** | Cross-platform Windows / Linux BLE backend via `btleplug` (also usable as an explicit macOS fallback) |
 | `serde` | Disabled | `Serialize` / `Deserialize` for protocol models, configs, profiles, and `.jsonl` captures |
 | `mock` | Disabled | Exposes `ReplayTransport` / `MultiReplayTransport` as public testing APIs |
 | `nfc` | Disabled | Enables NFC processor state monitoring, `Ntag215Image` / `NdefRecord`, and `Controller::nfc()` |
@@ -198,6 +199,11 @@ cargo publish --workspace --dry-run
 ---
 
 ## Documentation
+
+- API Reference (docs.rs):
+  - [`libjoy2`](https://docs.rs/libjoy2)
+  - [`joy2-protocol`](https://docs.rs/joy2-protocol)
+  - [`joy2-input`](https://docs.rs/joy2-input)
 
 The following architecture and protocol documents are currently written in Japanese:
 

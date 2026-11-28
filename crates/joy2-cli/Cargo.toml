@@ -8,10 +8,10 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories = ["command-line-utilities", "hardware-support", "game-development"]
-description = "Hardware probe, scanner, and live monitor CLI for libjoy2"
+description = "BLE scanner, GATT probe, and live monitor CLI for Nintendo Switch 2 Joy-Con 2 (JoyCon2) and Pro Controller 2"
 
 [dependencies]
-libjoy2 = { workspace = true, features = ["ble-btleplug", "serde", "nfc", "experimental-audio"] }
+libjoy2 = { workspace = true, features = ["ble-corebluetooth", "ble-btleplug", "serde", "nfc", "experimental-audio"] }
 joy2-protocol = { workspace = true, features = ["serde", "nfc", "experimental-audio"] }
 clap.workspace = true
 futures.workspace = true

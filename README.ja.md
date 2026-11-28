@@ -1,13 +1,13 @@
 [English](README.md) | **日本語**
 
-# `libjoy2`
+# `libjoy2` — Joy-Con 2 (JoyCon2) / Switch 2 コントローラー向け Rust BLE ライブラリ
 
 [![Crates.io](https://img.shields.io/crates/v/libjoy2.svg)](https://crates.io/crates/libjoy2)
 [![Docs.rs](https://docs.rs/libjoy2/badge.svg)](https://docs.rs/libjoy2)
 [![CI](https://github.com/aomona/libjoy2/actions/workflows/ci.yml/badge.svg)](https://github.com/aomona/libjoy2/actions/workflows/ci.yml)
 [![License](https://img.shields.io/crates/l/libjoy2.svg)](LICENSE-MIT)
 
-Nintendo Switch 2 の各種コントローラー（**Joy-Con 2 (L)** / **Joy-Con 2 (R)** / **Pro Controller 2**）と Bluetooth Low Energy (BLE) で通信し、デスクトップ／クリエイティブツール（お絵描き左手デバイス等）やユーティリティ向けに統一された入力イベント・センサーデータ・出力制御を提供するクロスプラットフォーム Rust ライブラリ＆診断 CLI です。
+Nintendo Switch 2 の **Joy-Con 2**（**JoyCon2** (L) / (R)、ジョイコン2）および **Pro Controller 2** と Bluetooth Low Energy (BLE) で通信し、デスクトップ／クリエイティブツール（お絵描き左手デバイス等）やユーティリティ向けに統一された入力イベント、光学マウス・6 軸 IMU センサーデータ、HD 振動 2 などの出力制御を提供するクロスプラットフォーム Rust ライブラリ＆診断 CLI です。
 
 > **免責・商標について**: 本プロジェクトは非公式のオープンソース実装であり、任天堂株式会社とは一切関係ありません。Nintendo Switch・Joy-Con・Pro Controller は任天堂株式会社の商標または登録商標です。
 
@@ -39,14 +39,15 @@ Nintendo Switch 2 の各種コントローラー（**Joy-Con 2 (L)** / **Joy-Con
 |---|---|---|
 | `joy2-protocol` | [crates/joy2-protocol](crates/joy2-protocol) | `tokio` / OS BLE 非依存の純粋プロトコル層（UUID・アドバタイズ識別・バイナリデコーダ・コマンドビルダー・SPI/NFC/Opus・`.jsonl` キャプチャ） |
 | `joy2-input` | [crates/joy2-input](crates/joy2-input) | ランタイム非依存の汎用入力処理エンジン（スティック校正・デッドゾーン・ダイヤル・ジェスチャ・コード・光学マウススライダー・IMU 姿勢推定・フェイルセーフ） |
-| `libjoy2` | [crates/libjoy2](crates/libjoy2) | `tokio` 非同期ランタイム、`Transport` トレイト、`btleplug` / `Mock` バックエンド、`Joy2Manager` / `Controller` / `ControllerHub` / `PairedJoyCon2` 公開ファサード |
+| `libjoy2` | [crates/libjoy2](crates/libjoy2) | `tokio` 非同期ランタイム、`Transport` トレイト、macOS ネイティブ `CoreBluetooth` / `btleplug` / `Mock` バックエンド、`Joy2Manager` / `Controller` / `ControllerHub` / `PairedJoyCon2` 公開ファサード |
 | `joy2-cli` | [crates/joy2-cli](crates/joy2-cli) | スキャン・GATT ダンプ・`.jsonl` キャプチャ・ライブモニター・SPI Flash 参照・ペア接続・NFC/Audio プローブ用 CLI |
 
 ### `libjoy2` Cargo Feature Flags
 
 | Feature | デフォルト | 説明 |
 |---|---|---|
-| `ble-btleplug` | **有効** | `btleplug` による macOS / Windows / Linux BLE バックエンド |
+| `ble-corebluetooth` | **有効** | 単一シリアル dispatch queue で動作する macOS ネイティブ CoreBluetooth バックエンド（macOS の `DefaultTransport`） |
+| `ble-btleplug` | **有効** | `btleplug` による Windows / Linux BLE バックエンド（macOS でもフォールバック比較用に利用可） |
 | `serde` | 無効 | モデル・設定・プロファイル・キャプチャ型の `Serialize` / `Deserialize` |
 | `mock` | 無効 | `ReplayTransport` / `MultiReplayTransport` を公開テスト API として有効化 |
 | `nfc` | 無効 | NFC プロセッサ状態監視、`Ntag215Image` / `NdefRecord`、`Controller::nfc()` を有効化 |
@@ -199,6 +200,10 @@ cargo publish --workspace --dry-run
 
 ## ドキュメント
 
+- API リファレンス（docs.rs）:
+  - [`libjoy2`](https://docs.rs/libjoy2)
+  - [`joy2-protocol`](https://docs.rs/joy2-protocol)
+  - [`joy2-input`](https://docs.rs/joy2-input)
 - 要件定義書: [docs/requirements.md](docs/requirements.md)
 - アーキテクチャ設計書: [docs/architecture.md](docs/architecture.md)
 - BLE GATT プロトコル仕様 & 実機検証チェックリスト: [docs/protocol.md](docs/protocol.md)

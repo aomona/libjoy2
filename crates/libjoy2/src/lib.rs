@@ -1,13 +1,22 @@
-//! Cross-platform Rust library for Nintendo Switch 2 controllers over BLE.
+//! Cross-platform Rust library for Nintendo Switch 2 **Joy-Con 2** (`JoyCon2` L/R) and
+//! **Pro Controller 2** over Bluetooth Low Energy (BLE).
 //!
-//! Supports **Joy-Con 2 (L)**, **Joy-Con 2 (R)**, and **Pro Controller 2** with unified input
+//! `libjoy2` communicates directly with **Joy-Con 2 (L)**, **Joy-Con 2 (R)**, and
+//! **Pro Controller 2** without OS Bluetooth pre-pairing, delivering unified input
 //! events, optical mouse tracking, 6-axis IMU attitude/gestures, player LEDs, HD Rumble 2,
 //! SPI flash factory calibration, host bonding (`0x15`) wake-on-button reconnect, multi-controller
 //! management ([`ControllerHub`]), and virtual L+R pairing ([`PairedJoyCon2`]).
 //!
+//! ## Supported Controllers
+//!
+//! - **Joy-Con 2 (L)** (`JoyCon2` Left, PID `0x2067`): buttons, 12-bit stick, optical mouse sensor, 6-axis IMU, HD Rumble 2, player LEDs, SPI flash.
+//! - **Joy-Con 2 (R)** (`JoyCon2` Right, PID `0x2066`): buttons, 12-bit stick, optical mouse sensor, 6-axis IMU, HD Rumble 2, player LEDs, SPI flash, NFC state monitoring.
+//! - **Pro Controller 2** (PID `0x2069`): full dual-stick gamepad (`GL`/`GR`/`C`), 6-axis IMU, HD Rumble 2, player LEDs, SPI flash, NFC state monitoring, experimental 3.5mm headset Opus input.
+//!
 //! ## Cargo Features
 //!
-//! - `ble-btleplug` *(default)*: cross-platform BLE backend powered by `btleplug`.
+//! - `ble-corebluetooth` *(default, macOS)*: native macOS CoreBluetooth BLE backend running on a single serial dispatch queue.
+//! - `ble-btleplug` *(default)*: cross-platform BLE backend powered by `btleplug` (default on Windows/Linux; opt-in fallback on macOS).
 //! - `serde`: `Serialize`/`Deserialize` for controller configs, profiles, and capture records.
 //! - `mock`: exposes [`transport::mock::ReplayTransport`] and multi-device replay helpers for offline tests.
 //! - `nfc`: enables NFC processor monitoring, NTAG215/NDEF helpers, and `Controller::nfc()`.
@@ -16,7 +25,7 @@
 //! ## Quick Start
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "ble-btleplug")]
+//! # #[cfg(any(feature = "ble-btleplug", all(target_os = "macos", feature = "ble-corebluetooth")))]
 //! # #[allow(dead_code)]
 //! # async fn quickstart() -> Result<(), Box<dyn std::error::Error>> {
 //! use libjoy2::{
@@ -119,6 +128,11 @@ pub use pair::{
     PairConnectionState, PairSide, PairedConfig, PairedEvent, PairedJoyCon2, PairedSnapshot,
 };
 pub use profile::ControllerProfile;
+#[cfg(any(
+    feature = "ble-btleplug",
+    all(target_os = "macos", feature = "ble-corebluetooth")
+))]
+pub use transport::DefaultTransport;
 pub use transport::{
     BleConnection, BleScanner, CharProperties, CharacteristicInfo, DeviceId, DiscoveredDevice,
     DiscoveryStream, GattProfile, NotificationPacket, NotificationStream, ScanFilter, ServiceInfo,
