@@ -51,6 +51,11 @@ impl ChordEngine {
         }
     }
 
+    /// Replaces chord detection rules while preserving tracked button and suppression state.
+    pub fn update_rules(&mut self, rules: Vec<ChordRule>) {
+        self.rules = rules;
+    }
+
     /// Evaluates button transitions and returns matched chord events plus buttons
     /// whose standalone `ShortPressed` should be suppressed on this release.
     pub fn update(&mut self, now_us: u64, curr_buttons: Buttons) -> (Vec<ChordEvent>, Buttons) {

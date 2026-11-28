@@ -15,7 +15,8 @@ use crate::transport::{BleConnection, CharProperties, DeviceId, WriteMode};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use joy2_input::{
-    DecodedInputReport, InputPipeline, PowerInfo, SpiFlashResponse, StickCalibration, StickSide,
+    DecodedInputReport, InputPipeline, InputPipelineConfig, PowerInfo, SpiFlashResponse,
+    StickCalibration, StickSide,
 };
 #[cfg(feature = "nfc")]
 use joy2_protocol::NfcProcessorState;
@@ -106,6 +107,10 @@ pub(super) enum ActorCommand {
     SetStickCalibration {
         side: StickSide,
         calibration: StickCalibration,
+    },
+    UpdateInputConfig {
+        config: InputPipelineConfig,
+        reply: oneshot::Sender<()>,
     },
     RecenterImu,
     ExportProfile {
@@ -297,7 +302,7 @@ pub(super) async fn run_controller_actor(
     initial_headset_input: bool,
     mut conn: Box<dyn BleConnection>,
     mut pipeline: InputPipeline,
-    config: ControllerConfig,
+    mut config: ControllerConfig,
     reconnect_fn: Option<ReconnectFn>,
     snapshot_tx: watch::Sender<ControllerSnapshot>,
     event_tx: broadcast::Sender<ControllerEvent>,
@@ -913,6 +918,13 @@ pub(super) async fn run_controller_actor(
                             ActorCommand::SetStickCalibration { side, calibration } => {
                                 pipeline.set_stick_calibration(side, calibration);
                             }
+                            ActorCommand::UpdateInputConfig {
+                                config: new_input,
+                                reply,
+                            } => {
+                                apply_input_config_update(&mut pipeline, &mut config, new_input);
+                                let _ = reply.send(());
+                            }
                             ActorCommand::RecenterImu => {
                                 pipeline.recenter_imu();
                                 publish_snapshot(kind, conn_state, &pipeline, &snapshot_tx);
@@ -1032,7 +1044,7 @@ pub(super) async fn run_controller_actor(
                         maybe_cmd,
                         &id,
                         kind,
-                        &config,
+                        &mut config,
                         active_feature_mask,
                         &mut pipeline,
                         &mut haptic_queue,
@@ -1060,7 +1072,7 @@ pub(super) async fn run_controller_actor(
                                 maybe_cmd,
                                 &id,
                                 kind,
-                                &config,
+                                &mut config,
                                 active_feature_mask,
                                 &mut pipeline,
                                 &mut haptic_queue,
@@ -1205,12 +1217,27 @@ pub(super) async fn run_controller_actor(
     }
 }
 
+fn apply_input_config_update(
+    pipeline: &mut InputPipeline,
+    config: &mut ControllerConfig,
+    new_input: InputPipelineConfig,
+) {
+    pipeline.update_config(new_input.clone());
+    config.input = new_input;
+    if let Some(cal) = pipeline.stick_calibration(StickSide::Left) {
+        config.input.left_calibration = cal;
+    }
+    if let Some(cal) = pipeline.stick_calibration(StickSide::Right) {
+        config.input.right_calibration = cal;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_reconnect_cmd(
     maybe_cmd: Option<ActorCommand>,
     id: &DeviceId,
     kind: DeviceKind,
-    config: &ControllerConfig,
+    config: &mut ControllerConfig,
     active_feature_mask: Option<FeatureMask>,
     pipeline: &mut InputPipeline,
     haptic_queue: &mut VecDeque<(HapticPreset, Duration)>,
@@ -1258,6 +1285,14 @@ fn handle_reconnect_cmd(
         }
         Some(ActorCommand::SetStickCalibration { side, calibration }) => {
             pipeline.set_stick_calibration(side, calibration);
+            false
+        }
+        Some(ActorCommand::UpdateInputConfig {
+            config: new_input,
+            reply,
+        }) => {
+            apply_input_config_update(pipeline, config, new_input);
+            let _ = reply.send(());
             false
         }
         Some(ActorCommand::RecenterImu) => {

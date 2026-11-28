@@ -21,6 +21,8 @@ async fn main() -> Result<(), Joy2Error> {
     let config = ControllerConfig::default()
         .with_orientation(Orientation::Vertical)
         .with_all_sensors()
+        // Set player LED 1 and refresh periodically so idle controllers do not enter sleep.
+        .with_keepalive(PlayerLedMask::LED_1, Duration::from_secs(30))
         .with_mouse_config(MouseConfig {
             enable_slider: true,
             axis_lock: MouseAxisLock::AutoDominant,
@@ -58,7 +60,6 @@ async fn main() -> Result<(), Joy2Error> {
     if let Err(err) = controller.apply_factory_stick_calibration().await {
         eprintln!("Warning: could not apply SPI factory stick calibration: {err}");
     }
-    controller.set_player_led_mask(PlayerLedMask::LED_1).await?;
     controller
         .play_haptic_pattern(HapticPattern::double_tap())
         .await?;

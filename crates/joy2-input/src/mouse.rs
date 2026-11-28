@@ -139,6 +139,21 @@ impl MouseProcessor {
         }
     }
 
+    /// Updates optical mouse processing configuration while preserving surface contact state.
+    pub fn update_config(&mut self, config: MouseConfig) {
+        if config.axis_lock != self.config.axis_lock {
+            self.auto_locked_axis = None;
+            self.auto_accum_x = 0.0;
+            self.auto_accum_y = 0.0;
+        }
+        if config.slider_step_units.to_bits() != self.config.slider_step_units.to_bits()
+            || !config.enable_slider
+        {
+            self.slider_remainder = 0.0;
+        }
+        self.config = config;
+    }
+
     /// Returns whether the sensor was in surface contact on the most recent update.
     #[must_use]
     pub const fn on_surface(&self) -> bool {

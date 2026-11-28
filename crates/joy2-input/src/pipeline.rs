@@ -288,6 +288,39 @@ impl InputPipeline {
         }
     }
 
+    /// Updates pipeline configuration at runtime while preserving active input state,
+    /// factory stick calibration (unless explicitly overridden), and learned IMU bias.
+    pub fn update_config(&mut self, config: InputPipelineConfig) {
+        self.gestures.update_config(config.gesture);
+        self.chords.update_rules(config.chord_rules);
+        if let Some(proc) = self.left_stick.as_mut() {
+            proc.update_config(StickConfig {
+                orientation: config.orientation,
+                calibration: config.left_calibration,
+                auto_calibrate_range: config.auto_calibrate_range,
+                deadzone: config.deadzone,
+                direction: config.direction,
+                dial: config.dial,
+            });
+        }
+        if let Some(proc) = self.right_stick.as_mut() {
+            proc.update_config(StickConfig {
+                orientation: config.orientation,
+                calibration: config.right_calibration,
+                auto_calibrate_range: config.auto_calibrate_range,
+                deadzone: config.deadzone,
+                direction: config.direction,
+                dial: config.dial,
+            });
+        }
+        if let Some(proc) = self.mouse.as_mut() {
+            proc.update_config(config.mouse);
+        }
+        if let Some(proc) = self.imu.as_mut() {
+            proc.update_config(config.imu);
+        }
+    }
+
     /// Advances idle gesture timers (long press, auto-repeat, double-tap expiration) at `now_us`.
     pub fn tick(&mut self, now_us: u64) -> Vec<InputEvent> {
         self.gestures
@@ -610,5 +643,347 @@ mod tests {
         assert_eq!(stick.normalized.x, 0.0);
         assert_eq!(stick.normalized.y, 0.0);
         assert_eq!(pipe.snapshot().left_dir8, Some(Direction8::Neutral));
+    }
+
+    fn make_jc2r_motion(
+        ts_ms: u16,
+        delta_ms: u16,
+        accel: [i16; 3],
+        gyro: [i16; 3],
+    ) -> MotionBlockRaw {
+        MotionBlockRaw {
+            timestamp_ms: ts_ms,
+            delta_ms,
+            format: 0x0F,
+            flags: 3,
+            gyro_integral: [0; 3],
+            samples: [
+                ImuSampleRaw { accel, gyro: None },
+                ImuSampleRaw {
+                    accel,
+                    gyro: Some(gyro),
+                },
+                ImuSampleRaw {
+                    accel,
+                    gyro: Some(gyro),
+                },
+            ],
+        }
+    }
+
+    fn make_jc2r_report(
+        buttons: Buttons,
+        mouse: Option<MouseRaw>,
+        motion: Option<MotionBlockRaw>,
+    ) -> DecodedInputReport {
+        DecodedInputReport {
+            kind: DeviceKind::JoyCon2Right,
+            report_id: 0x08,
+            packet_counter: 1,
+            power: PowerInfo::from_byte(0x0c),
+            buttons,
+            left_stick: None,
+            right_stick: Some(StickRaw { x: 2048, y: 2048 }),
+            sensor_flags: 0x38,
+            nfc_status: Some(0),
+            mouse,
+            motion,
+        }
+    }
+
+    #[test]
+    fn update_config_applies_orientation_deadzone_dial_gesture_chords_and_mouse_immediately() {
+        let mut pipe = InputPipeline::new(DeviceKind::JoyCon2Left, InputPipelineConfig::default());
+
+        // Initially Vertical: physical Left (700, 2048) maps to (-1.0, 0.0) / Direction8::Left.
+        let _ = pipe.process_report(
+            0,
+            &make_report(Buttons::empty(), Some(StickRaw { x: 700, y: 2048 })),
+        );
+        let before = pipe.snapshot().left_stick.unwrap();
+        assert!((before.normalized.x + 1.0).abs() < 1e-4);
+        assert_eq!(pipe.snapshot().left_dir8, Some(Direction8::Left));
+
+        // Anchor dial at rim Up (2048, 3400) before updating dial notch angle.
+        let _ = pipe.process_report(
+            10_000,
+            &make_report(Buttons::empty(), Some(StickRaw { x: 2048, y: 3400 })),
+        );
+
+        // Apply updated orientation, deadzone, dial notch angle, gestures, chords, and mouse config.
+        let updated = InputPipelineConfig {
+            orientation: Orientation::Horizontal,
+            gesture: GestureConfig {
+                long_press_ms: 100,
+                repeat_initial_delay_ms: 0,
+                enable_double_tap: false,
+                ..Default::default()
+            },
+            deadzone: DeadzoneConfig {
+                inner_radial: 0.8,
+                ..Default::default()
+            },
+            dial: DialConfig {
+                min_magnitude: 0.5,
+                notch_angle_rad: core::f32::consts::PI / 12.0, // 15 deg per notch
+            },
+            mouse: MouseConfig {
+                sensitivity_x: 2.0,
+                axis_lock: MouseAxisLock::Horizontal,
+                enable_slider: true,
+                slider_step_units: 10.0,
+                ..Default::default()
+            },
+            chord_rules: vec![ChordRule {
+                id: 99,
+                modifiers: Buttons::ZL,
+                trigger: Button::DpadUp,
+                mode: ChordMode::DelayedOnRelease,
+            }],
+            ..Default::default()
+        };
+        pipe.update_config(updated);
+
+        // Physical Left (700, 2048) now rotates 90 deg CW to Up in Horizontal grip.
+        let _ = pipe.process_report(
+            20_000,
+            &make_report(Buttons::empty(), Some(StickRaw { x: 700, y: 2048 })),
+        );
+        let rotated = pipe.snapshot().left_stick.unwrap();
+        assert!(rotated.normalized.x.abs() < 1e-4);
+        assert!((rotated.normalized.y - 1.0).abs() < 1e-4);
+        assert_eq!(pipe.snapshot().left_dir8, Some(Direction8::Up));
+
+        // Mid deflection (2048, 2724 -> mag 0.5) is now suppressed by raised inner_radial = 0.8.
+        let _ = pipe.process_report(
+            30_000,
+            &make_report(Buttons::empty(), Some(StickRaw { x: 2048, y: 2724 })),
+        );
+        assert_eq!(pipe.snapshot().left_stick.unwrap().polar.magnitude, 0.0);
+
+        // Dial rotation: re-anchor at Horizontal Up -> (700, 2048) (90 deg), then rotate ~31 deg CW.
+        // In Horizontal JC2L: x_h = norm.y, y_h = -norm.x; angle 59 deg => norm.y = 0.515, norm.x = -0.857.
+        let _ = pipe.process_report(
+            40_000,
+            &make_report(Buttons::empty(), Some(StickRaw { x: 700, y: 2048 })),
+        );
+        let dial_evs = pipe.process_report(
+            50_000,
+            &make_report(Buttons::empty(), Some(StickRaw { x: 889, y: 2744 })),
+        );
+        assert!(dial_evs.iter().any(|e| matches!(
+            e,
+            InputEvent::StickDial { event, .. } if event.notch_steps == 2
+        )));
+
+        // New chord rule & gesture timing take effect immediately; repeat is disabled.
+        let _ = pipe.process_report(60_000, &make_report(Buttons::ZL, None));
+        let chord_evs =
+            pipe.process_report(70_000, &make_report(Buttons::ZL | Buttons::DPAD_UP, None));
+        assert!(
+            chord_evs
+                .iter()
+                .any(|e| matches!(e, InputEvent::ChordTriggered(c) if c.rule_id == 99))
+        );
+
+        let tick_evs = pipe.tick(180_000);
+        assert!(tick_evs.iter().any(|e| matches!(
+            e,
+            InputEvent::ButtonGesture(ButtonGestureEvent {
+                button: Button::ZL,
+                gesture: ButtonGestureKind::LongPressed,
+                ..
+            })
+        )));
+        assert!(!tick_evs.iter().any(|e| matches!(
+            e,
+            InputEvent::ButtonGesture(ButtonGestureEvent {
+                gesture: ButtonGestureKind::Repeated { .. },
+                ..
+            })
+        )));
+
+        // Updated mouse config takes effect immediately (2x sensitivity, horizontal lock, 10-unit slider).
+        let mut mouse_report = make_report(Buttons::empty(), None);
+        mouse_report.mouse = Some(MouseRaw {
+            dx: 10,
+            dy: 5,
+            surface_quality: 0x20,
+        });
+        let mouse_evs = pipe.process_report(190_000, &mouse_report);
+        assert!(mouse_evs.iter().any(|e| matches!(
+            e,
+            InputEvent::MouseMoved(m) if (m.dx - 20.0).abs() < 1e-4 && m.dy == 0.0
+        )));
+        assert!(mouse_evs.iter().any(|e| matches!(
+            e,
+            InputEvent::MouseSlider(s) if s.axis == MouseSliderAxis::Horizontal && s.steps == 2
+        )));
+    }
+
+    #[test]
+    fn update_config_preserves_factory_calibration_unless_explicitly_overridden() {
+        let mut pipe = InputPipeline::new(DeviceKind::JoyCon2Left, InputPipelineConfig::default());
+        let factory = StickCalibration {
+            center_x: 1958,
+            center_y: 2127,
+            min_x: 798,
+            max_x: 3236,
+            min_y: 911,
+            max_y: 3342,
+        };
+        assert!(pipe.set_stick_calibration(StickSide::Left, factory));
+
+        // Passing StickCalibration::default() preserves the applied factory calibration.
+        pipe.update_config(InputPipelineConfig {
+            orientation: Orientation::Horizontal,
+            ..Default::default()
+        });
+        assert_eq!(pipe.stick_calibration(StickSide::Left), Some(factory));
+
+        // Passing an explicit non-default calibration overrides it.
+        let custom = StickCalibration {
+            center_x: 2000,
+            center_y: 2000,
+            min_x: 800,
+            max_x: 3200,
+            min_y: 800,
+            max_y: 3200,
+        };
+        pipe.update_config(InputPipelineConfig {
+            left_calibration: custom,
+            ..Default::default()
+        });
+        assert_eq!(pipe.stick_calibration(StickSide::Left), Some(custom));
+    }
+
+    #[test]
+    fn update_config_preserves_learned_imu_bias_and_recenter_reference() {
+        use crate::imu::{DEFAULT_GYRO_DPS_PER_LSB, ImuGestureKind, ImuTwistAxis};
+
+        let mut pipe = InputPipeline::new(
+            DeviceKind::JoyCon2Right,
+            InputPipelineConfig {
+                imu: ImuConfig {
+                    bias_learning_rate: 0.2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        // Learn a stationary +2.0/-2.0 dps gyro bias over 40 samples.
+        let bias_raw = (2.0 / DEFAULT_GYRO_DPS_PER_LSB).round() as i16;
+        for i in 0..40u64 {
+            let motion =
+                make_jc2r_motion(i as u16 * 25, 25, [0, 0, 4096], [bias_raw, -bias_raw, 0]);
+            let _ = pipe.process_report(
+                i * 25_000,
+                &make_jc2r_report(Buttons::empty(), None, Some(motion)),
+            );
+        }
+        let learned_bias = pipe.snapshot().imu.unwrap().gyro_bias_dps;
+        assert!((learned_bias.x - 2.0).abs() < 0.15);
+        assert!((learned_bias.y + 2.0).abs() < 0.15);
+
+        // Rotate 45 deg in yaw (> stationary threshold so bias isn't overwritten), then recenter.
+        let yaw_raw = (90.0 / DEFAULT_GYRO_DPS_PER_LSB).round() as i16;
+        for i in 40..60u64 {
+            let motion = make_jc2r_motion(i as u16 * 25, 25, [0, 0, 4096], [0, 0, yaw_raw]);
+            let _ = pipe.process_report(
+                i * 25_000,
+                &make_jc2r_report(Buttons::empty(), None, Some(motion)),
+            );
+        }
+        assert!(pipe.snapshot().imu.unwrap().euler.yaw_deg.abs() > 30.0);
+        pipe.recenter_imu();
+        assert!(pipe.snapshot().imu.unwrap().euler.yaw_deg.abs() < 0.01);
+
+        // Update IMU config (enabling twist dial, disabling further bias learning).
+        pipe.update_config(InputPipelineConfig {
+            imu: ImuConfig {
+                auto_calibrate_gyro_bias: false,
+                enable_twist_dial: true,
+                twist_axis: ImuTwistAxis::Roll,
+                twist_step_deg: 10.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        // Verify learned gyro bias and recentered yaw reference survived update_config.
+        let post_motion = make_jc2r_motion(1500, 25, [0, 0, 4096], [bias_raw, -bias_raw, 0]);
+        let _ = pipe.process_report(
+            60 * 25_000,
+            &make_jc2r_report(Buttons::empty(), None, Some(post_motion)),
+        );
+        let imu = pipe.snapshot().imu.unwrap();
+        assert!((imu.gyro_bias_dps.x - 2.0).abs() < 0.15);
+        assert!(imu.gyro_dps.x.abs() < 0.15);
+        assert!(imu.euler.yaw_deg.abs() < 0.5);
+
+        // Verify the newly enabled twist dial fires immediately ((420 - 2.0 bias) * 0.025s = 10.45 deg -> 1 step).
+        let roll_raw = (420.0 / DEFAULT_GYRO_DPS_PER_LSB).round() as i16;
+        let twist_motion = make_jc2r_motion(1525, 25, [0, 0, 4096], [roll_raw, 0, 0]);
+        let twist_evs = pipe.process_report(
+            61 * 25_000,
+            &make_jc2r_report(Buttons::empty(), None, Some(twist_motion)),
+        );
+        assert!(twist_evs.iter().any(|e| matches!(
+            e,
+            InputEvent::ImuGesture(ImuGestureEvent {
+                kind: ImuGestureKind::TwistDial {
+                    axis: ImuTwistAxis::Roll,
+                    steps: 1,
+                    ..
+                },
+                ..
+            })
+        )));
+    }
+
+    #[test]
+    fn update_config_does_not_emit_duplicate_press_for_held_buttons() {
+        let mut pipe = InputPipeline::new(DeviceKind::JoyCon2Left, InputPipelineConfig::default());
+
+        let ev1 = pipe.process_report(0, &make_report(Buttons::ZL, None));
+        assert!(ev1.iter().any(|e| matches!(
+            e,
+            InputEvent::ButtonGesture(ButtonGestureEvent {
+                button: Button::ZL,
+                gesture: ButtonGestureKind::Pressed,
+                ..
+            })
+        )));
+
+        pipe.update_config(InputPipelineConfig {
+            gesture: GestureConfig {
+                debounce_ms: 0,
+                long_press_ms: 200,
+                repeat_initial_delay_ms: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let ev2 = pipe.process_report(20_000, &make_report(Buttons::ZL, None));
+        assert!(!ev2.iter().any(|e| matches!(
+            e,
+            InputEvent::ButtonGesture(ButtonGestureEvent {
+                button: Button::ZL,
+                gesture: ButtonGestureKind::Pressed,
+                ..
+            })
+        )));
+
+        let ev3 = pipe.process_report(40_000, &make_report(Buttons::empty(), None));
+        assert!(ev3.iter().any(|e| matches!(
+            e,
+            InputEvent::ButtonGesture(ButtonGestureEvent {
+                button: Button::ZL,
+                gesture: ButtonGestureKind::Released,
+                ..
+            })
+        )));
     }
 }
