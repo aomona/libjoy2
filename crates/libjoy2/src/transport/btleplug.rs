@@ -12,9 +12,10 @@ use btleplug::api::{
     Manager as _, Peripheral as _, ScanFilter as BtleScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use joy2_protocol::{AdvertisementInfo, DeviceKind, classify_advertisement};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, trace};
@@ -54,6 +55,7 @@ impl Transport for BtleplugTransport {
         Ok(BtleplugScanner {
             adapter,
             peripherals: Arc::new(Mutex::new(HashMap::new())),
+            scan_ctrl: ScanController::new(),
         })
     }
 }
@@ -63,6 +65,211 @@ impl Transport for BtleplugTransport {
 pub struct BtleplugScanner {
     adapter: Adapter,
     peripherals: Arc<Mutex<HashMap<String, Peripheral>>>,
+    scan_ctrl: ScanController,
+}
+
+#[async_trait]
+trait ScanAdapter: Clone + Send + Sync + 'static {
+    async fn start_scan(&self) -> Result<(), Joy2Error>;
+    async fn stop_scan(&self) -> Result<(), Joy2Error>;
+}
+
+#[async_trait]
+impl ScanAdapter for Adapter {
+    async fn start_scan(&self) -> Result<(), Joy2Error> {
+        // Scan without OS-level service UUID filters so controllers that advertise
+        // only manufacturer data (e.g. Company ID 0x0553) are reliably captured.
+        Central::start_scan(self, BtleScanFilter::default())
+            .await
+            .map_err(map_btleplug_err)
+    }
+
+    async fn stop_scan(&self) -> Result<(), Joy2Error> {
+        Central::stop_scan(self).await.map_err(map_btleplug_err)
+    }
+}
+
+/// Coordinates `start_scan` / `stop_scan` transitions across overlapping scan lifetimes.
+///
+/// Prevents a dropped or timed-out `discover_stream` background task from calling
+/// `stop_scan()` after a newer scan has already started on the same BLE adapter.
+#[derive(Clone, Debug, Default)]
+struct ScanController {
+    generation: Arc<AtomicU64>,
+    op_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl ScanController {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn begin_scan(&self) -> u64 {
+        self.generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn is_current(&self, expected_gen: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) == expected_gen
+    }
+
+    fn try_claim_stop(&self, expected_gen: u64) -> bool {
+        self.generation
+            .compare_exchange(
+                expected_gen,
+                expected_gen.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    async fn start_scan<A: ScanAdapter>(&self, adapter: &A) -> Result<u64, Joy2Error> {
+        let _guard = self.op_lock.lock().await;
+        let scan_gen = self.begin_scan();
+        adapter.start_scan().await?;
+        Ok(scan_gen)
+    }
+
+    async fn stop_scan_if_current<A: ScanAdapter>(
+        &self,
+        adapter: &A,
+        expected_gen: u64,
+    ) -> Result<bool, Joy2Error> {
+        let _guard = self.op_lock.lock().await;
+        if self.try_claim_stop(expected_gen) {
+            adapter.stop_scan().await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn force_stop_scan<A: ScanAdapter>(&self, adapter: &A) -> Result<(), Joy2Error> {
+        let _guard = self.op_lock.lock().await;
+        self.invalidate();
+        adapter.stop_scan().await
+    }
+}
+
+#[async_trait]
+trait ScanEventProcessor: Send + 'static {
+    type Event: Send + 'static;
+
+    async fn process_event(&mut self, event: Self::Event) -> Option<DiscoveredDevice>;
+}
+
+struct BtleplugEventProcessor {
+    adapter: Adapter,
+    filter: ScanFilter,
+    peripherals: Arc<Mutex<HashMap<String, Peripheral>>>,
+    emitted: HashMap<String, DeviceKind>,
+}
+
+#[async_trait]
+impl ScanEventProcessor for BtleplugEventProcessor {
+    type Event = CentralEvent;
+
+    async fn process_event(&mut self, event: Self::Event) -> Option<DiscoveredDevice> {
+        let periph_id = match event {
+            CentralEvent::DeviceDiscovered(id)
+            | CentralEvent::DeviceUpdated(id)
+            | CentralEvent::ManufacturerDataAdvertisement { id, .. }
+            | CentralEvent::ServicesAdvertisement { id, .. }
+            | CentralEvent::RssiUpdate { id, .. } => id,
+            _ => return None,
+        };
+        let peripheral = self.adapter.peripheral(&periph_id).await.ok()?;
+        let (id_str, dev) = inspect_peripheral(&peripheral, &self.filter).await.ok()??;
+        let should_emit = match self.emitted.get(&id_str) {
+            None => true,
+            Some(&prev) => prev == DeviceKind::Unknown && dev.kind != DeviceKind::Unknown,
+        };
+        if !should_emit {
+            return None;
+        }
+        self.emitted.insert(id_str.clone(), dev.kind);
+        {
+            let mut cache = self.peripherals.lock().expect("peripherals mutex poisoned");
+            cache.insert(id_str, peripheral);
+        }
+        Some(dev)
+    }
+}
+
+async fn run_guarded_discover_window<A: ScanAdapter>(
+    adapter: &A,
+    scan_ctrl: &ScanController,
+    timeout: Duration,
+) -> Result<(), Joy2Error> {
+    let scan_gen = scan_ctrl.start_scan(adapter).await?;
+
+    tokio::time::sleep(timeout).await;
+
+    if let Err(err) = scan_ctrl.stop_scan_if_current(adapter, scan_gen).await {
+        debug!("btleplug stop_scan returned non-fatal error: {err}");
+    }
+    Ok(())
+}
+
+async fn start_guarded_discovery_stream<A, S, P>(
+    adapter: A,
+    scan_ctrl: ScanController,
+    mut events: S,
+    timeout: Duration,
+    mut processor: P,
+) -> Result<DiscoveryStream, Joy2Error>
+where
+    A: ScanAdapter,
+    S: Stream<Item = P::Event> + Unpin + Send + 'static,
+    P: ScanEventProcessor,
+{
+    let scan_gen = scan_ctrl.start_scan(&adapter).await?;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<DiscoveredDevice>(64);
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    tokio::spawn(async move {
+        loop {
+            if tx.is_closed() || !scan_ctrl.is_current(scan_gen) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = tx.closed() => break,
+                () = tokio::time::sleep_until(deadline) => break,
+                maybe_ev = events.next() => {
+                    if !scan_ctrl.is_current(scan_gen) {
+                        break;
+                    }
+                    let Some(ev) = maybe_ev else {
+                        break;
+                    };
+                    if let Some(dev) = processor.process_event(ev).await {
+                        if !scan_ctrl.is_current(scan_gen) {
+                            break;
+                        }
+                        if tx.send(dev).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Err(err) = scan_ctrl.stop_scan_if_current(&adapter, scan_gen).await {
+            debug!("btleplug stop_scan returned non-fatal error: {err}");
+        }
+        drop(processor);
+    });
+
+    Ok(Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|dev| (dev, rx))
+    })))
 }
 
 async fn inspect_peripheral(
@@ -113,19 +320,7 @@ impl BleScanner for BtleplugScanner {
             return Err(Joy2Error::AdapterUnavailable);
         }
 
-        // Scan without OS-level service UUID filters so controllers that advertise
-        // only manufacturer data (e.g. Company ID 0x0553) are reliably captured.
-        self.adapter
-            .start_scan(BtleScanFilter::default())
-            .await
-            .map_err(map_btleplug_err)?;
-
-        tokio::time::sleep(timeout).await;
-
-        let stop_res = self.adapter.stop_scan().await;
-        if let Err(err) = stop_res {
-            debug!("btleplug stop_scan returned non-fatal error: {err}");
-        }
+        run_guarded_discover_window(&self.adapter, &self.scan_ctrl, timeout).await?;
 
         let found = self.adapter.peripherals().await.map_err(map_btleplug_err)?;
         let mut discovered = Vec::new();
@@ -168,71 +363,25 @@ impl BleScanner for BtleplugScanner {
         }
 
         // Subscribe to CentralEvent stream before starting scan so initial packets are not missed.
-        let mut events = self.adapter.events().await.map_err(map_btleplug_err)?;
-        self.adapter
-            .start_scan(BtleScanFilter::default())
-            .await
-            .map_err(map_btleplug_err)?;
-
-        let (tx, rx) = tokio::sync::mpsc::channel::<DiscoveredDevice>(64);
-        let adapter = self.adapter.clone();
-        let peripherals = Arc::clone(&self.peripherals);
-        let deadline = tokio::time::Instant::now() + timeout;
-
-        tokio::spawn(async move {
-            let mut emitted: HashMap<String, DeviceKind> = HashMap::new();
-            loop {
-                if tx.is_closed() {
-                    break;
-                }
-                tokio::select! {
-                    () = tx.closed() => break,
-                    () = tokio::time::sleep_until(deadline) => break,
-                    maybe_ev = events.next() => {
-                        let Some(ev) = maybe_ev else {
-                            break;
-                        };
-                        let periph_id = match ev {
-                            CentralEvent::DeviceDiscovered(id)
-                            | CentralEvent::DeviceUpdated(id)
-                            | CentralEvent::ManufacturerDataAdvertisement { id, .. }
-                            | CentralEvent::ServicesAdvertisement { id, .. }
-                            | CentralEvent::RssiUpdate { id, .. } => id,
-                            _ => continue,
-                        };
-                        let Ok(peripheral) = adapter.peripheral(&periph_id).await else {
-                            continue;
-                        };
-                        let Ok(Some((id_str, dev))) = inspect_peripheral(&peripheral, &filter).await else {
-                            continue;
-                        };
-                        let should_emit = match emitted.get(&id_str) {
-                            None => true,
-                            Some(&prev) => prev == DeviceKind::Unknown && dev.kind != DeviceKind::Unknown,
-                        };
-                        if should_emit {
-                            emitted.insert(id_str.clone(), dev.kind);
-                            {
-                                let mut cache = peripherals.lock().expect("peripherals mutex poisoned");
-                                cache.insert(id_str, peripheral);
-                            }
-                            if tx.send(dev).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = adapter.stop_scan().await;
-        });
-
-        Ok(Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|dev| (dev, rx))
-        })))
+        let events = self.adapter.events().await.map_err(map_btleplug_err)?;
+        let processor = BtleplugEventProcessor {
+            adapter: self.adapter.clone(),
+            filter,
+            peripherals: Arc::clone(&self.peripherals),
+            emitted: HashMap::new(),
+        };
+        start_guarded_discovery_stream(
+            self.adapter.clone(),
+            self.scan_ctrl.clone(),
+            events,
+            timeout,
+            processor,
+        )
+        .await
     }
 
     async fn stop_scan(&mut self) -> Result<(), Joy2Error> {
-        if let Err(err) = self.adapter.stop_scan().await {
+        if let Err(err) = self.scan_ctrl.force_stop_scan(&self.adapter).await {
             debug!("btleplug stop_scan returned non-fatal error: {err}");
         }
         Ok(())
@@ -392,5 +541,597 @@ fn map_btleplug_err(err: btleplug::Error) -> Joy2Error {
         btleplug::Error::DeviceNotFound => Joy2Error::DeviceNotFound("unknown".into()),
         btleplug::Error::NotConnected => Joy2Error::Disconnected("not connected".into()),
         other => Joy2Error::Transport(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AdapterOp {
+        Start,
+        Stop,
+    }
+
+    #[derive(Debug, Default)]
+    struct MockAdapterState {
+        scanning: bool,
+        ops: Vec<AdapterOp>,
+        start_count: usize,
+        stop_count: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockScanAdapter {
+        state: Arc<Mutex<MockAdapterState>>,
+        in_flight_ops: Arc<AtomicUsize>,
+        max_concurrent_ops: Arc<AtomicUsize>,
+        yield_on_ops: bool,
+        start_notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl MockScanAdapter {
+        fn new(yield_on_ops: bool) -> Self {
+            Self {
+                yield_on_ops,
+                ..Self::default()
+            }
+        }
+
+        fn record_enter(&self) {
+            let active = self.in_flight_ops.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent_ops.fetch_max(active, Ordering::SeqCst);
+        }
+
+        fn record_exit(&self) {
+            self.in_flight_ops.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        fn is_scanning(&self) -> bool {
+            self.state
+                .lock()
+                .expect("mock adapter mutex poisoned")
+                .scanning
+        }
+
+        fn ops(&self) -> Vec<AdapterOp> {
+            self.state
+                .lock()
+                .expect("mock adapter mutex poisoned")
+                .ops
+                .clone()
+        }
+
+        fn start_count(&self) -> usize {
+            self.state
+                .lock()
+                .expect("mock adapter mutex poisoned")
+                .start_count
+        }
+
+        fn stop_count(&self) -> usize {
+            self.state
+                .lock()
+                .expect("mock adapter mutex poisoned")
+                .stop_count
+        }
+
+        fn max_concurrent_ops(&self) -> usize {
+            self.max_concurrent_ops.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl ScanAdapter for MockScanAdapter {
+        async fn start_scan(&self) -> Result<(), Joy2Error> {
+            self.record_enter();
+            if self.yield_on_ops {
+                tokio::task::yield_now().await;
+            }
+            {
+                let mut state = self.state.lock().expect("mock adapter mutex poisoned");
+                state.scanning = true;
+                state.start_count += 1;
+                state.ops.push(AdapterOp::Start);
+            }
+            self.start_notify.notify_waiters();
+            self.record_exit();
+            Ok(())
+        }
+
+        async fn stop_scan(&self) -> Result<(), Joy2Error> {
+            self.record_enter();
+            if self.yield_on_ops {
+                tokio::task::yield_now().await;
+            }
+            {
+                let mut state = self.state.lock().expect("mock adapter mutex poisoned");
+                state.scanning = false;
+                state.stop_count += 1;
+                state.ops.push(AdapterOp::Stop);
+            }
+            self.record_exit();
+            Ok(())
+        }
+    }
+
+    struct MockEvent {
+        device: Option<DiscoveredDevice>,
+        yield_once: bool,
+    }
+
+    struct MockEventProcessor {
+        entered_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        release_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl MockEventProcessor {
+        fn immediate() -> (Self, tokio::sync::oneshot::Receiver<()>) {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    entered_tx: None,
+                    release_rx: None,
+                    done_tx: Some(done_tx),
+                },
+                done_rx,
+            )
+        }
+
+        fn gated() -> (
+            Self,
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        ) {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    entered_tx: Some(entered_tx),
+                    release_rx: Some(release_rx),
+                    done_tx: Some(done_tx),
+                },
+                entered_rx,
+                release_tx,
+                done_rx,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl ScanEventProcessor for MockEventProcessor {
+        type Event = MockEvent;
+
+        async fn process_event(&mut self, event: Self::Event) -> Option<DiscoveredDevice> {
+            if let Some(entered_tx) = self.entered_tx.take() {
+                let _ = entered_tx.send(());
+            }
+            if let Some(release_rx) = self.release_rx.take() {
+                let _ = release_rx.await;
+            }
+            if event.yield_once {
+                tokio::task::yield_now().await;
+            }
+            event.device
+        }
+    }
+
+    impl Drop for MockEventProcessor {
+        fn drop(&mut self) {
+            if let Some(done_tx) = self.done_tx.take() {
+                let _ = done_tx.send(());
+            }
+        }
+    }
+
+    fn mock_event_stream() -> (
+        tokio::sync::mpsc::UnboundedSender<MockEvent>,
+        Pin<Box<dyn Stream<Item = MockEvent> + Send>>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|ev| (ev, rx))
+        }));
+        (tx, stream)
+    }
+
+    fn dummy_device(id: &str) -> DiscoveredDevice {
+        DiscoveredDevice {
+            id: DeviceId(id.to_owned()),
+            kind: DeviceKind::JoyCon2Left,
+            advertisement: AdvertisementInfo::default(),
+        }
+    }
+
+    async fn await_done(done_rx: tokio::sync::oneshot::Receiver<()>) {
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("scan task did not finish within timeout")
+            .expect("scan task dropped unexpectedly");
+    }
+
+    #[test]
+    fn scan_controller_generation_semantics() {
+        let ctrl = ScanController::new();
+        let g1 = ctrl.begin_scan();
+        assert_eq!(g1, 1);
+        assert!(ctrl.is_current(g1));
+        assert!(!ctrl.is_current(g1 + 1));
+
+        let g2 = ctrl.begin_scan();
+        assert_eq!(g2, 2);
+        assert!(!ctrl.is_current(g1));
+        assert!(ctrl.is_current(g2));
+
+        assert!(!ctrl.try_claim_stop(g1));
+        assert!(ctrl.try_claim_stop(g2));
+        assert!(!ctrl.try_claim_stop(g2));
+        assert!(!ctrl.is_current(g2));
+
+        let g3 = ctrl.begin_scan();
+        assert!(ctrl.is_current(g3));
+        ctrl.invalidate();
+        assert!(!ctrl.is_current(g3));
+        assert!(!ctrl.try_claim_stop(g3));
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_1_and_starting_stream_2_never_stops_scan_2() {
+        let adapter = MockScanAdapter::new(false);
+        let scan_ctrl = ScanController::new();
+
+        let (ev1_tx, ev1_stream) = mock_event_stream();
+        let (proc1, entered1_rx, release1_tx, done1_rx) = MockEventProcessor::gated();
+        let stream1 = start_guarded_discovery_stream(
+            adapter.clone(),
+            scan_ctrl.clone(),
+            ev1_stream,
+            Duration::from_secs(30),
+            proc1,
+        )
+        .await
+        .expect("stream1 should start");
+        assert!(adapter.is_scanning());
+
+        ev1_tx
+            .send(MockEvent {
+                device: None,
+                yield_once: false,
+            })
+            .expect("send event1");
+        tokio::time::timeout(Duration::from_secs(2), entered1_rx)
+            .await
+            .expect("task1 should enter process_event")
+            .expect("entered1 channel closed");
+
+        // Drop stream #1 while task #1 is still paused mid-loop, then immediately start stream #2.
+        drop(stream1);
+        let (ev2_tx, ev2_stream) = mock_event_stream();
+        let (proc2, done2_rx) = MockEventProcessor::immediate();
+        let mut stream2 = start_guarded_discovery_stream(
+            adapter.clone(),
+            scan_ctrl.clone(),
+            ev2_stream,
+            Duration::from_secs(30),
+            proc2,
+        )
+        .await
+        .expect("stream2 should start");
+
+        // Release task #1 so its delayed exit cleanup runs after scan #2 has already started.
+        release1_tx.send(()).expect("release task1");
+        await_done(done1_rx).await;
+
+        assert!(adapter.is_scanning());
+        assert_eq!(adapter.stop_count(), 0);
+        assert_eq!(adapter.ops(), vec![AdapterOp::Start, AdapterOp::Start]);
+
+        let expected = dummy_device("joycon-2");
+        ev2_tx
+            .send(MockEvent {
+                device: Some(expected.clone()),
+                yield_once: false,
+            })
+            .expect("send event2");
+        let received = tokio::time::timeout(Duration::from_secs(2), stream2.next())
+            .await
+            .expect("stream2 should receive device");
+        assert_eq!(received, Some(expected));
+
+        drop(stream2);
+        await_done(done2_rx).await;
+        assert!(!adapter.is_scanning());
+        assert_eq!(adapter.stop_count(), 1);
+        assert_eq!(
+            adapter.ops(),
+            vec![AdapterOp::Start, AdapterOp::Start, AdapterOp::Stop]
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_scan_invalidates_stream_1_delayed_cleanup() {
+        let adapter = MockScanAdapter::new(false);
+        let scan_ctrl = ScanController::new();
+
+        let (ev1_tx, ev1_stream) = mock_event_stream();
+        let (proc1, entered1_rx, release1_tx, done1_rx) = MockEventProcessor::gated();
+        let stream1 = start_guarded_discovery_stream(
+            adapter.clone(),
+            scan_ctrl.clone(),
+            ev1_stream,
+            Duration::from_secs(30),
+            proc1,
+        )
+        .await
+        .expect("stream1 should start");
+
+        ev1_tx
+            .send(MockEvent {
+                device: None,
+                yield_once: false,
+            })
+            .expect("send event1");
+        tokio::time::timeout(Duration::from_secs(2), entered1_rx)
+            .await
+            .expect("task1 should enter process_event")
+            .expect("entered1 channel closed");
+
+        drop(stream1);
+        scan_ctrl
+            .force_stop_scan(&adapter)
+            .await
+            .expect("force_stop_scan should succeed");
+        assert!(!adapter.is_scanning());
+        assert_eq!(adapter.stop_count(), 1);
+
+        let (_ev2_tx, ev2_stream) = mock_event_stream();
+        let (proc2, done2_rx) = MockEventProcessor::immediate();
+        let stream2 = start_guarded_discovery_stream(
+            adapter.clone(),
+            scan_ctrl.clone(),
+            ev2_stream,
+            Duration::from_secs(30),
+            proc2,
+        )
+        .await
+        .expect("stream2 should start");
+        assert!(adapter.is_scanning());
+        assert_eq!(adapter.start_count(), 2);
+
+        // Task #1's delayed cleanup runs after stop_scan() + scan #2 start and must not stop scan #2.
+        release1_tx.send(()).expect("release task1");
+        await_done(done1_rx).await;
+
+        assert!(adapter.is_scanning());
+        assert_eq!(adapter.stop_count(), 1);
+        assert_eq!(
+            adapter.ops(),
+            vec![AdapterOp::Start, AdapterOp::Stop, AdapterOp::Start]
+        );
+
+        drop(stream2);
+        await_done(done2_rx).await;
+        assert!(!adapter.is_scanning());
+        assert_eq!(adapter.stop_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_scan_prevents_duplicate_stop_before_next_scan() {
+        let adapter = MockScanAdapter::new(false);
+        let scan_ctrl = ScanController::new();
+
+        let (ev1_tx, ev1_stream) = mock_event_stream();
+        let (proc1, entered1_rx, release1_tx, done1_rx) = MockEventProcessor::gated();
+        let stream1 = start_guarded_discovery_stream(
+            adapter.clone(),
+            scan_ctrl.clone(),
+            ev1_stream,
+            Duration::from_secs(30),
+            proc1,
+        )
+        .await
+        .expect("stream1 should start");
+
+        ev1_tx
+            .send(MockEvent {
+                device: None,
+                yield_once: false,
+            })
+            .expect("send event1");
+        tokio::time::timeout(Duration::from_secs(2), entered1_rx)
+            .await
+            .expect("task1 should enter process_event")
+            .expect("entered1 channel closed");
+
+        drop(stream1);
+        scan_ctrl
+            .force_stop_scan(&adapter)
+            .await
+            .expect("force_stop_scan should succeed");
+
+        release1_tx.send(()).expect("release task1");
+        await_done(done1_rx).await;
+
+        assert!(!adapter.is_scanning());
+        assert_eq!(adapter.stop_count(), 1);
+        assert_eq!(adapter.ops(), vec![AdapterOp::Start, AdapterOp::Stop]);
+    }
+
+    #[tokio::test]
+    async fn normal_timeout_calls_stop_scan_once() {
+        let adapter = MockScanAdapter::new(false);
+        let scan_ctrl = ScanController::new();
+
+        let (_ev_tx, ev_stream) = mock_event_stream();
+        let (proc1, done1_rx) = MockEventProcessor::immediate();
+        let mut stream1 = start_guarded_discovery_stream(
+            adapter.clone(),
+            scan_ctrl,
+            ev_stream,
+            Duration::from_millis(25),
+            proc1,
+        )
+        .await
+        .expect("stream1 should start");
+
+        let item = tokio::time::timeout(Duration::from_secs(2), stream1.next())
+            .await
+            .expect("stream1 should complete on timeout");
+        assert!(item.is_none());
+        await_done(done1_rx).await;
+
+        assert!(!adapter.is_scanning());
+        assert_eq!(adapter.start_count(), 1);
+        assert_eq!(adapter.stop_count(), 1);
+        assert_eq!(adapter.ops(), vec![AdapterOp::Start, AdapterOp::Stop]);
+    }
+
+    #[tokio::test]
+    async fn normal_drop_without_newer_scan_calls_stop_scan_once() {
+        let adapter = MockScanAdapter::new(false);
+        let scan_ctrl = ScanController::new();
+
+        let (_ev_tx, ev_stream) = mock_event_stream();
+        let (proc1, done1_rx) = MockEventProcessor::immediate();
+        let stream1 = start_guarded_discovery_stream(
+            adapter.clone(),
+            scan_ctrl,
+            ev_stream,
+            Duration::from_secs(30),
+            proc1,
+        )
+        .await
+        .expect("stream1 should start");
+        assert!(adapter.is_scanning());
+
+        drop(stream1);
+        await_done(done1_rx).await;
+
+        assert!(!adapter.is_scanning());
+        assert_eq!(adapter.start_count(), 1);
+        assert_eq!(adapter.stop_count(), 1);
+        assert_eq!(adapter.ops(), vec![AdapterOp::Start, AdapterOp::Stop]);
+    }
+
+    #[tokio::test]
+    async fn discover_window_does_not_stop_superseding_scan() {
+        let adapter = MockScanAdapter::new(false);
+        let scan_ctrl = ScanController::new();
+        let start_notified = adapter.start_notify.notified();
+
+        let adapter_bg = adapter.clone();
+        let ctrl_bg = scan_ctrl.clone();
+        let discover_task = tokio::spawn(async move {
+            run_guarded_discover_window(&adapter_bg, &ctrl_bg, Duration::from_millis(60)).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), start_notified)
+            .await
+            .expect("discover window should start scan");
+
+        let (_ev2_tx, ev2_stream) = mock_event_stream();
+        let (proc2, done2_rx) = MockEventProcessor::immediate();
+        let stream2 = start_guarded_discovery_stream(
+            adapter.clone(),
+            scan_ctrl,
+            ev2_stream,
+            Duration::from_secs(30),
+            proc2,
+        )
+        .await
+        .expect("stream2 should start");
+
+        discover_task
+            .await
+            .expect("discover task join")
+            .expect("discover window should succeed");
+
+        assert!(adapter.is_scanning());
+        assert_eq!(adapter.stop_count(), 0);
+        assert_eq!(adapter.ops(), vec![AdapterOp::Start, AdapterOp::Start]);
+
+        drop(stream2);
+        await_done(done2_rx).await;
+        assert!(!adapter.is_scanning());
+        assert_eq!(adapter.stop_count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rapid_concurrent_start_drop_stop_start_cycles_leave_newest_scan_active() {
+        let adapter = MockScanAdapter::new(true);
+        let scan_ctrl = ScanController::new();
+        let mut prior_txs = Vec::new();
+        let mut prior_dones = Vec::new();
+
+        for i in 0..50usize {
+            let (ev_tx, ev_stream) = mock_event_stream();
+            let (proc_i, done_rx) = MockEventProcessor::immediate();
+            let stream = start_guarded_discovery_stream(
+                adapter.clone(),
+                scan_ctrl.clone(),
+                ev_stream,
+                Duration::from_secs(30),
+                proc_i,
+            )
+            .await
+            .expect("cycle stream should start");
+
+            let _ = ev_tx.send(MockEvent {
+                device: (i % 2 == 0).then(|| dummy_device(&format!("dev-{i}"))),
+                yield_once: true,
+            });
+            prior_txs.push(ev_tx);
+            prior_dones.push(done_rx);
+
+            drop(stream);
+            if i % 2 == 0 {
+                scan_ctrl
+                    .force_stop_scan(&adapter)
+                    .await
+                    .expect("force_stop_scan should succeed");
+            }
+        }
+
+        let (final_ev_tx, final_ev_stream) = mock_event_stream();
+        let (final_proc, final_done_rx) = MockEventProcessor::immediate();
+        let mut final_stream = start_guarded_discovery_stream(
+            adapter.clone(),
+            scan_ctrl.clone(),
+            final_ev_stream,
+            Duration::from_secs(30),
+            final_proc,
+        )
+        .await
+        .expect("final stream should start");
+
+        for done_rx in prior_dones {
+            await_done(done_rx).await;
+        }
+        drop(prior_txs);
+
+        assert!(adapter.is_scanning());
+        assert!(adapter.max_concurrent_ops() <= 1);
+
+        let expected = dummy_device("newest-joycon");
+        final_ev_tx
+            .send(MockEvent {
+                device: Some(expected.clone()),
+                yield_once: false,
+            })
+            .expect("send final event");
+        let received = tokio::time::timeout(Duration::from_secs(2), final_stream.next())
+            .await
+            .expect("final stream should remain active");
+        assert_eq!(received, Some(expected));
+
+        drop(final_stream);
+        await_done(final_done_rx).await;
+        assert!(!adapter.is_scanning());
     }
 }
