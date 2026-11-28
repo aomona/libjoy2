@@ -1,6 +1,9 @@
-//! Pure protocol layer for Nintendo Switch 2 BLE controllers.
+//! Pure BLE GATT protocol layer for Nintendo Switch 2 **Joy-Con 2** (`JoyCon2` L/R) and
+//! **Pro Controller 2** controllers.
 //!
-//! This crate is intentionally independent of any async runtime or OS Bluetooth stack.
+//! Provides GATT UUIDs, advertising classification (`0x0553`, PIDs `0x2067` / `0x2066` / `0x2069`),
+//! binary input report decoders, command builders, HD Rumble 2 encoding, and SPI flash helpers —
+//! intentionally independent of any async runtime or OS Bluetooth stack.
 //!
 //! ## Cargo Features
 //!

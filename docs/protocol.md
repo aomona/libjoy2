@@ -1,13 +1,13 @@
-# Switch 2 コントローラー BLE GATT プロトコルリファレンス & 実機検証チェックリスト
+# Joy-Con 2 (JoyCon2) / Pro Controller 2 — Switch 2 コントローラー BLE GATT プロトコルリファレンス & 実機検証チェックリスト
 
 - **対象デバイス**: Joy-Con 2 (L), Joy-Con 2 (R), Pro Controller 2
-- **関連設計書**: [architecture.md](file:///Users/aobahibino/orca/projects/libjoy2/docs/architecture.md)
+- **関連設計書**: [architecture.md](architecture.md)
 
 ---
 
 ## 1. 検証ステータス凡例と運用ルール
 
-Switch 2 コントローラーの BLE プロトコルは公式公開されておらず、本ドキュメントにはコミュニティによるリバースエンジニアリング知見をもとにした初期リファレンスを記載している。`libjoy2` の実装においては推測による誤デコードを防ぐため、各項目を以下のステータスで厳密に管理する。
+Switch 2 コントローラー（Joy-Con 2 / JoyCon2・Pro Controller 2）の BLE プロトコルは公式公開されておらず、本ドキュメントにはコミュニティによるリバースエンジニアリング知見をもとにした初期リファレンスを記載している。`libjoy2` の実装においては推測による誤デコードを防ぐため、各項目を以下のステータスで厳密に管理する。
 
 - **`[コミュニティ知見・要実機検証]`**: コミュニティ公開資料から得られた初期値。Step 1-1 の `joy2-cli probe` による実機採取で確認するまで確定値として扱わない。
 - **`[実機検証済み]`**: 手元の実機（Joy-Con 2 (L) / (R) / Pro Controller 2）から採取したパケットトレース（`fixtures/`）と突合し、一致を確認した仕様。

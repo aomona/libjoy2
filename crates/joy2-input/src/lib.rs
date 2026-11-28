@@ -1,8 +1,9 @@
-//! Runtime-independent generic input processing engine for `libjoy2`.
+//! Runtime-independent input processing engine for Nintendo Switch 2 **Joy-Con 2**
+//! (`JoyCon2` L/R) and **Pro Controller 2** (`libjoy2`).
 //!
 //! All gesture timers, stick calibrations, directional conversions, dial rotations,
-//! chords, and failsafe resets operate purely on explicit microsecond timestamps (`u64`)
-//! without OS or async-runtime dependencies.
+//! chords, optical mouse sliders, 6-axis IMU attitude/gestures, and failsafe resets operate
+//! purely on explicit microsecond timestamps (`u64`) without OS or async-runtime dependencies.
 //!
 //! ## Cargo Features
 //!

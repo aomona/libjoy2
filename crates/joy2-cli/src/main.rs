@@ -17,7 +17,7 @@ use uuid::Uuid;
 #[command(
     name = "joy2-cli",
     version,
-    about = "Nintendo Switch 2 BLE probe & diagnostic CLI"
+    about = "Nintendo Switch 2 Joy-Con 2 (JoyCon2) & Pro Controller 2 BLE probe & diagnostic CLI"
 )]
 struct Cli {
     #[command(subcommand)]

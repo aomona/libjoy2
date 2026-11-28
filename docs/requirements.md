@@ -1,4 +1,4 @@
-# `libjoy2` 要件定義書
+# `libjoy2` 要件定義書（Joy-Con 2 / JoyCon2・Pro Controller 2 BLE ライブラリ）
 
 - **ドキュメントバージョン**: `1.0 (Baseline Confirmed)`
 - **対象ライブラリ**: `libjoy2`（Rust クロスプラットフォームライブラリ）
@@ -11,7 +11,7 @@
 
 ## 1. プロジェクト概要・目的
 
-`libjoy2` は、Nintendo Switch 2 の各種コントローラー（**Joy-Con 2 (L)/(R)** および **Pro Controller 2**）と Bluetooth Low Energy（BLE）を介して通信し、**お絵描き用左手デバイスアプリケーション**をはじめとする多様なデスクトップ／クリエイティブツールから安全かつ統一的に扱えるようにするための **クロスプラットフォーム Rust ライブラリ** である。
+`libjoy2` は、Nintendo Switch 2 の各種コントローラー（**Joy-Con 2 (L)/(R)**（**JoyCon2**）および **Pro Controller 2**）と Bluetooth Low Energy（BLE）を介して通信し、**お絵描き用左手デバイスアプリケーション**をはじめとする多様なデスクトップ／クリエイティブツールから安全かつ統一的に扱えるようにするための **クロスプラットフォーム Rust ライブラリ** である。
 
 ### 1.1 背景と解決したい課題
 - Switch 2 コントローラーは初代 Switch（Bluetooth Classic HID）と異なり、**BLE 上の独自 GATT プロトコル**を採用しているため、OS 標準のゲームパッドドライバや一般的な HID ライブラリではそのまま認識・利用できない。
@@ -275,7 +275,7 @@
 
 ## 8. 確定済みの前提・設計決定事項
 
-本要件定義はユーザーとの合意に基づき確定済みであり、以下の前提で基本設計（[architecture.md](file:///Users/aobahibino/orca/projects/libjoy2/docs/architecture.md)）およびプロトコル検証（[protocol.md](file:///Users/aobahibino/orca/projects/libjoy2/docs/protocol.md)）へ進む。
+本要件定義はユーザーとの合意に基づき確定済みであり、以下の前提で基本設計（[architecture.md](architecture.md)）およびプロトコル検証（[protocol.md](protocol.md)）へ進む。
 
 1. **実機検証環境**: **Joy-Con 2 (L)**・**Joy-Con 2 (R)**・**Pro Controller 2** の全 3 機種を保有しており、実機プローブおよびパケットキャプチャによる検証を実施する。
 2. **非同期ランタイム方針**: 公開非同期 API は `tokio` を標準サポートし、プロトコル解析層（`joy2-protocol`）および汎用入力処理層（`joy2-input`）はランタイム非依存に分離する。

@@ -77,8 +77,10 @@ pub struct FactoryStickCalibrations {
     pub right: Option<StickCalibration>,
 }
 
-/// Handle to a connected Switch 2 controller running an asynchronous input pipeline.
+/// Handle to a connected Switch 2 controller (Joy-Con 2 or Pro Controller 2) running an asynchronous input pipeline.
 #[derive(Clone)]
+#[doc(alias = "joycon2")]
+#[doc(alias = "Joy-Con 2")]
 pub struct Controller {
     id: DeviceId,
     kind: DeviceKind,

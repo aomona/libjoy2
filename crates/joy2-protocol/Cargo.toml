@@ -8,7 +8,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Pure protocol definitions, GATT UUIDs, and binary decoders for Nintendo Switch 2 controllers"
+description = "Pure BLE GATT protocol definitions, UUIDs, and binary decoders for Nintendo Switch 2 Joy-Con 2 (JoyCon2) and Pro Controller 2"
 exclude = ["tests/"]
 
 [features]

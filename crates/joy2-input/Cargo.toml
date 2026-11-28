@@ -8,7 +8,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Runtime-independent input processing, gesture detection, stick calibration, and failsafe engine for libjoy2"
+description = "Runtime-independent input engine (gestures, chords, stick calibration, IMU, mouse, failsafe) for Joy-Con 2 (JoyCon2) and Switch 2 controllers"
 
 [features]
 default = []

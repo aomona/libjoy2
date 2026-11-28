@@ -188,6 +188,8 @@ enum PairActorCommand {
 
 /// Virtual paired controller combining one Joy-Con 2 (L) and one Joy-Con 2 (R).
 #[derive(Clone)]
+#[doc(alias = "joycon2")]
+#[doc(alias = "Joy-Con 2")]
 pub struct PairedJoyCon2 {
     left: Controller,
     right: Controller,

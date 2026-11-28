@@ -3,9 +3,12 @@
 use bitflags::bitflags;
 use core::fmt;
 
-/// Identified Switch 2 controller model.
+/// Identified Nintendo Switch 2 controller model (Joy-Con 2 / Pro Controller 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[doc(alias = "joycon2")]
+#[doc(alias = "Joy-Con 2")]
+#[doc(alias = "switch2")]
 #[non_exhaustive]
 pub enum DeviceKind {
     /// Left Joy-Con 2 controller.
