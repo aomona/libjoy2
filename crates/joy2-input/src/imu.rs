@@ -359,6 +359,15 @@ impl ImuProcessor {
         }
     }
 
+    /// Updates IMU processing configuration while preserving attitude, reference orientation,
+    /// and learned gyro bias.
+    pub fn update_config(&mut self, config: ImuConfig) {
+        if config.twist_axis != self.config.twist_axis || !config.enable_twist_dial {
+            self.twist_remainder_deg = 0.0;
+        }
+        self.config = config;
+    }
+
     /// Sets the current orientation as zero reference for relative Euler/Quaternion outputs.
     pub fn recenter(&mut self) {
         self.reference_orientation = self.raw_orientation;

@@ -29,6 +29,9 @@
 //! let config = ControllerConfig::default()
 //!     .with_orientation(Orientation::Vertical)
 //!     .with_all_sensors()
+//!     // Recommended for desktop sessions: keep player LED 1 active with periodic keepalives
+//!     // so idle controllers stay awake without manual LED writes.
+//!     .with_keepalive(PlayerLedMask::LED_1, Duration::from_secs(30))
 //!     .with_chord_rule(ChordRule {
 //!         id: 1,
 //!         modifiers: Buttons::ZL,
@@ -36,10 +39,9 @@
 //!         mode: ChordMode::DelayedOnRelease,
 //!     });
 //!
-//! let (_target, controller, mut events) = manager
+//! let (_target, _controller, mut events) = manager
 //!     .connect_first(ScanFilter::default(), Duration::from_secs(10), config)
 //!     .await?;
-//! controller.set_player_led_mask(PlayerLedMask::LED_1).await?;
 //!
 //! while let Ok(ev) = events.recv().await {
 //!     if let ControllerEvent::Input(InputEvent::ChordTriggered(chord)) = ev {

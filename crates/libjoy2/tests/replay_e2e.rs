@@ -7,8 +7,9 @@ use libjoy2::transport::mock::ReplayTransport;
 use libjoy2::{
     Button, ButtonGestureKind, Buttons, ChordMode, ChordRule, ConnectionState, ControllerConfig,
     ControllerEvent, ControllerProfile, DeviceKind, Direction8, FeatureMask, HapticPattern,
-    HapticPreset, HapticSafetyConfig, InputEvent, Joy2Manager, MouseAxisLock, MouseConfig,
-    MouseSliderAxis, Orientation, PlayerLedMask, PlayerLedPattern, StickCalibration, StickSide,
+    HapticPreset, HapticSafetyConfig, InputEvent, InputPipelineConfig, Joy2Manager, MouseAxisLock,
+    MouseConfig, MouseSliderAxis, Orientation, PlayerLedMask, PlayerLedPattern, StickCalibration,
+    StickSide,
 };
 use std::time::Duration;
 
@@ -649,5 +650,135 @@ async fn command_write_pacing_spaces_back_to_back_writes() {
             .any(|w| w.data == joy2_protocol::build_set_player_leds(0x03))
     );
     assert!(writes.iter().any(|w| w.data.starts_with(&[0x0A, 0x91])));
+    controller.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn update_input_config_updates_live_pipeline_preserves_calibration_and_updates_profile() {
+    let mut idle_jc2l = [0u8; 63];
+    idle_jc2l[0] = 1;
+    idle_jc2l[1] = 0x0c;
+    // Matches live idle reading (1957, 2136) near factory center (1958, 2127).
+    idle_jc2l[5..8].copy_from_slice(&[0xa5, 0x87, 0x85]);
+
+    let records = vec![CaptureRecord::new(
+        1_000,
+        DeviceKind::JoyCon2Left,
+        CaptureDirection::Rx,
+        INPUT_JOYCON2_L,
+        &idle_jc2l,
+        None,
+    )];
+
+    // Real stick cal a6f784fef44b88044c -> center (1958, 2127), min (798, 911), max (3236, 3342).
+    let stick_cal_page = decode_hex("a6f784fef44b88044c");
+    let transport = ReplayTransport::from_records("jc2l-live-update-e2e", records)
+        .with_spi_flash_pages([(SPI_ADDR_PRIMARY_STICK_CAL, stick_cal_page)])
+        .with_keep_open(true);
+    let manager =
+        Joy2Manager::with_transport(transport.clone()).with_min_connect_cooldown(Duration::ZERO);
+    let devices = manager.scan(Duration::from_secs(1)).await.unwrap();
+
+    let cfg = ControllerConfig::default()
+        .with_orientation(Orientation::Vertical)
+        .with_command_write_pacing(Duration::ZERO);
+    let (controller, mut rx) = manager
+        .connect_with_events(&devices[0].id, cfg)
+        .await
+        .unwrap();
+
+    let applied = controller.apply_factory_stick_calibration().await.unwrap();
+    let expected_cal = StickCalibration {
+        center_x: 1958,
+        center_y: 2127,
+        min_x: 798,
+        max_x: 3236,
+        min_y: 911,
+        max_y: 3342,
+    };
+    assert_eq!(applied.left, Some(expected_cal));
+
+    let updated_input = InputPipelineConfig {
+        orientation: Orientation::Horizontal,
+        chord_rules: vec![ChordRule {
+            id: 42,
+            modifiers: Buttons::ZL,
+            trigger: Button::DpadUp,
+            mode: ChordMode::DelayedOnRelease,
+        }],
+        mouse: MouseConfig {
+            sensitivity_x: 2.0,
+            axis_lock: MouseAxisLock::Horizontal,
+            enable_slider: true,
+            slider_step_units: 10.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    controller
+        .update_input_config(updated_input.clone())
+        .await
+        .unwrap();
+
+    // Packet 1: ZL held, stick pushed physically Left (798, 2127) -> Up in Horizontal orientation,
+    // and optical mouse dx=10, dy=4 -> dx=20.0, dy=0.0, 2 slider steps.
+    let mut pkt1 = [0u8; 63];
+    pkt1[0] = 2;
+    pkt1[1] = 0x0c;
+    pkt1[2] = 0x20; // ZL
+    pkt1[5..8].copy_from_slice(&[0x1E, 0xF3, 0x84]); // x=798, y=2127
+    pkt1[8] = 0x38;
+    pkt1[0x09..0x0B].copy_from_slice(&10i16.to_le_bytes());
+    pkt1[0x0B..0x0D].copy_from_slice(&4i16.to_le_bytes());
+    pkt1[0x0D] = 0x20;
+    assert_eq!(transport.push_notification(INPUT_JOYCON2_L, &pkt1), 1);
+
+    // Packet 2: ZL + DpadUp -> triggers ChordRule #42 added via update_input_config.
+    let mut pkt2 = pkt1;
+    pkt2[0] = 3;
+    pkt2[2] = 0x28; // ZL | DPAD_UP
+    pkt2[0x09..0x0D].fill(0);
+    assert_eq!(transport.push_notification(INPUT_JOYCON2_L, &pkt2), 1);
+
+    let mut saw_up_dir = false;
+    let mut saw_mouse_move = false;
+    let mut saw_mouse_slider = false;
+    let mut saw_chord = false;
+
+    while !(saw_up_dir && saw_mouse_move && saw_mouse_slider && saw_chord) {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for post-update input events")
+            .expect("event channel closed unexpectedly");
+        match ev {
+            ControllerEvent::Input(InputEvent::StickDirection8Changed {
+                side: StickSide::Left,
+                current: Direction8::Up,
+                ..
+            }) => {
+                saw_up_dir = true;
+            }
+            ControllerEvent::Input(InputEvent::MouseMoved(m))
+                if (m.dx - 20.0).abs() < 1e-4 && m.dy == 0.0 =>
+            {
+                saw_mouse_move = true;
+            }
+            ControllerEvent::Input(InputEvent::MouseSlider(s))
+                if s.axis == MouseSliderAxis::Horizontal && s.steps == 2 =>
+            {
+                saw_mouse_slider = true;
+            }
+            ControllerEvent::Input(InputEvent::ChordTriggered(c)) if c.rule_id == 42 => {
+                saw_chord = true;
+            }
+            _ => {}
+        }
+    }
+
+    let profile = controller.export_profile(false).await.unwrap();
+    assert_eq!(profile.orientation, Orientation::Horizontal);
+    assert_eq!(profile.mouse, updated_input.mouse);
+    assert_eq!(profile.left_calibration, Some(expected_cal));
+
     controller.disconnect().await.unwrap();
 }

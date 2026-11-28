@@ -85,6 +85,27 @@ impl ButtonGestureEngine {
         }
     }
 
+    /// Updates gesture timing configuration while preserving active button states.
+    pub fn update_config(&mut self, config: GestureConfig) {
+        self.config = config;
+        let repeat_disabled =
+            self.config.repeat_initial_delay_ms == 0 || self.config.repeat_interval_ms == 0;
+        let double_tap_disabled =
+            !self.config.enable_double_tap || self.config.double_tap_window_ms == 0;
+        let debounce_disabled = self.config.debounce_ms == 0;
+        for st in &mut self.states {
+            if repeat_disabled {
+                st.next_repeat_us = None;
+            }
+            if double_tap_disabled {
+                st.pending_single_tap_deadline_us = None;
+            }
+            if debounce_disabled {
+                st.pending_raw_deadline_us = None;
+            }
+        }
+    }
+
     /// Returns bitmask of all buttons currently in the debounced-pressed state.
     #[must_use]
     pub fn debounced_buttons(&self) -> Buttons {

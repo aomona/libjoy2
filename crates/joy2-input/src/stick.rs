@@ -415,6 +415,12 @@ impl DialDetector {
         }
     }
 
+    /// Updates dial detection configuration while clearing partial notch accumulation.
+    pub fn update_config(&mut self, config: DialConfig) {
+        self.config = config;
+        self.accumulated_rad = 0.0;
+    }
+
     /// Resets rotation tracking (used on neutral return or disconnect failsafe).
     pub fn reset(&mut self) {
         self.last_angle = None;
@@ -592,6 +598,19 @@ impl StickProcessor {
     #[must_use]
     pub const fn side(&self) -> StickSide {
         self.side
+    }
+
+    /// Updates stick processing configuration while preserving active state and existing calibration
+    /// when `config.calibration` is left at [`StickCalibration::default()`].
+    pub fn update_config(&mut self, config: StickConfig) {
+        self.orientation = config.orientation;
+        if config.calibration != StickCalibration::default() {
+            self.calibration = config.calibration;
+        }
+        self.auto_calibrate_range = config.auto_calibrate_range;
+        self.deadzone = config.deadzone;
+        self.direction_cfg = config.direction;
+        self.dial.update_config(config.dial);
     }
 
     /// Replaces the stick calibration bounds at runtime (e.g., from factory SPI flash data).

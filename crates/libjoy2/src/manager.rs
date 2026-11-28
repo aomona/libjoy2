@@ -6,8 +6,8 @@ use crate::hub::{HotplugConfig, HotplugEvent, HotplugWatcher};
 #[cfg(feature = "ble-btleplug")]
 use crate::transport::btleplug::BtleplugTransport;
 use crate::transport::{
-    BleScanner, CharProperties, DeviceId, DiscoveredDevice, DiscoveryStream, GattProfile,
-    ScanFilter, Transport,
+    BleConnection, BleScanner, CharProperties, DeviceId, DiscoveredDevice, DiscoveryStream,
+    GattProfile, ScanFilter, Transport,
 };
 use futures::StreamExt;
 use joy2_protocol::DeviceKind;
@@ -338,25 +338,7 @@ impl<T: Transport> Joy2Manager<T> {
                         *guard = Some(transport_arc.scanner().await?);
                     }
                     let scanner = guard.as_mut().expect("scanner initialized");
-                    if scan_before_connect {
-                        let filter = ScanFilter::new().with_include_all_ble(true);
-                        let mut stream = scanner.discover_stream(filter, scan_window).await?;
-                        let mut seen = false;
-                        while let Some(dev) = stream.next().await {
-                            if dev.id == target_id {
-                                seen = true;
-                                break;
-                            }
-                        }
-                        drop(stream);
-                        let _ = scanner.stop_scan().await;
-                        if !seen {
-                            return Err(Joy2Error::Timeout(format!(
-                                "wake scan timed out waiting for {target_id}"
-                            )));
-                        }
-                    }
-                    scanner.connect(&target_id).await
+                    reconnect_device(scanner, &target_id, scan_before_connect, scan_window).await
                 })
             });
             f
@@ -394,6 +376,68 @@ impl<T: Transport> Joy2Manager<T> {
         }
         attempts.insert(id.clone(), now);
         Ok(())
+    }
+}
+
+async fn scan_for_device<S: BleScanner>(
+    scanner: &mut S,
+    target_id: &DeviceId,
+    scan_window: Duration,
+) -> Result<bool, Joy2Error> {
+    let filter = ScanFilter::new().with_include_all_ble(true);
+    let mut stream = scanner.discover_stream(filter, scan_window).await?;
+    let mut seen = false;
+    while let Some(dev) = stream.next().await {
+        if dev.id == *target_id {
+            seen = true;
+            break;
+        }
+    }
+    drop(stream);
+    let _ = scanner.stop_scan().await;
+    Ok(seen)
+}
+
+async fn reconnect_device<S: BleScanner>(
+    scanner: &mut S,
+    target_id: &DeviceId,
+    scan_before_connect: bool,
+    scan_window: Duration,
+) -> Result<Box<dyn BleConnection>, Joy2Error> {
+    if scan_before_connect {
+        let seen = scan_for_device(scanner, target_id, scan_window).await?;
+        if !seen {
+            return Err(Joy2Error::Timeout(format!(
+                "wake scan timed out waiting for {target_id}"
+            )));
+        }
+        return scanner.connect(target_id).await;
+    }
+
+    match scanner.connect(target_id).await {
+        Ok(conn) => Ok(conn),
+        Err(err) => {
+            let is_fatal = matches!(
+                err,
+                Joy2Error::AdapterUnavailable | Joy2Error::PermissionDenied
+            );
+            if is_fatal || scan_window.is_zero() {
+                return Err(err);
+            }
+            tracing::debug!(
+                id = %target_id,
+                error = %err,
+                ?scan_window,
+                "direct reconnect failed; falling back to BLE scan"
+            );
+            let seen = scan_for_device(scanner, target_id, scan_window).await?;
+            if !seen {
+                return Err(Joy2Error::Timeout(format!(
+                    "reconnect fallback scan timed out waiting for {target_id} (initial connect error: {err})"
+                )));
+            }
+            scanner.connect(target_id).await
+        }
     }
 }
 
@@ -525,6 +569,400 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "expected immediate connect well before 5s timeout, took {elapsed:?}"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockConnectError {
+        DeviceNotFound,
+        AdapterUnavailable,
+        PermissionDenied,
+    }
+
+    struct FallbackMockState {
+        device_id: DeviceId,
+        available_for_connect: std::sync::atomic::AtomicBool,
+        rediscover_on_scan: std::sync::atomic::AtomicBool,
+        unavailable_error: StdMutex<MockConnectError>,
+        connect_attempts: std::sync::atomic::AtomicUsize,
+        direct_failures: std::sync::atomic::AtomicUsize,
+        discover_stream_calls: std::sync::atomic::AtomicUsize,
+        stop_scan_calls: std::sync::atomic::AtomicUsize,
+        live_tx: StdMutex<Option<mpsc::UnboundedSender<crate::transport::NotificationPacket>>>,
+    }
+
+    #[derive(Clone)]
+    struct FallbackMockTransport {
+        state: Arc<FallbackMockState>,
+    }
+
+    impl FallbackMockTransport {
+        fn new(id: &str) -> Self {
+            Self {
+                state: Arc::new(FallbackMockState {
+                    device_id: DeviceId(id.to_owned()),
+                    available_for_connect: std::sync::atomic::AtomicBool::new(true),
+                    rediscover_on_scan: std::sync::atomic::AtomicBool::new(true),
+                    unavailable_error: StdMutex::new(MockConnectError::DeviceNotFound),
+                    connect_attempts: std::sync::atomic::AtomicUsize::new(0),
+                    direct_failures: std::sync::atomic::AtomicUsize::new(0),
+                    discover_stream_calls: std::sync::atomic::AtomicUsize::new(0),
+                    stop_scan_calls: std::sync::atomic::AtomicUsize::new(0),
+                    live_tx: StdMutex::new(None),
+                }),
+            }
+        }
+
+        fn drop_connection(&self) {
+            self.state
+                .available_for_connect
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            *self.state.live_tx.lock().expect("live_tx mutex poisoned") = None;
+        }
+    }
+
+    struct FallbackMockScanner {
+        state: Arc<FallbackMockState>,
+    }
+
+    struct FallbackMockConnection {
+        state: Arc<FallbackMockState>,
+        connected: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for FallbackMockTransport {
+        type Scanner = FallbackMockScanner;
+
+        async fn scanner(&self) -> Result<Self::Scanner, Joy2Error> {
+            Ok(FallbackMockScanner {
+                state: Arc::clone(&self.state),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BleScanner for FallbackMockScanner {
+        async fn discover(
+            &mut self,
+            _filter: ScanFilter,
+            _timeout: Duration,
+        ) -> Result<Vec<DiscoveredDevice>, Joy2Error> {
+            Ok(Vec::new())
+        }
+
+        async fn discover_stream(
+            &mut self,
+            _filter: ScanFilter,
+            _timeout: Duration,
+        ) -> Result<DiscoveryStream, Joy2Error> {
+            self.state
+                .discover_stream_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dev = if self
+                .state
+                .rediscover_on_scan
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.state
+                    .available_for_connect
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Some(DiscoveredDevice {
+                    id: self.state.device_id.clone(),
+                    kind: DeviceKind::JoyCon2Left,
+                    advertisement: joy2_protocol::AdvertisementInfo {
+                        local_name: Some("Joy-Con 2 (L)".into()),
+                        rssi: Some(-42),
+                        manufacturer_data: vec![],
+                        service_uuids: vec![PRIMARY_SERVICE],
+                    },
+                })
+            } else {
+                None
+            };
+            Ok(Box::pin(futures::stream::iter(dev)))
+        }
+
+        async fn stop_scan(&mut self) -> Result<(), Joy2Error> {
+            self.state
+                .stop_scan_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn connect(
+            &self,
+            id: &DeviceId,
+        ) -> Result<Box<dyn crate::transport::BleConnection>, Joy2Error> {
+            self.state
+                .connect_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if *id != self.state.device_id {
+                return Err(Joy2Error::DeviceNotFound(id.to_string()));
+            }
+            if !self
+                .state
+                .available_for_connect
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.state
+                    .direct_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let err = match *self
+                    .state
+                    .unavailable_error
+                    .lock()
+                    .expect("unavailable_error mutex poisoned")
+                {
+                    MockConnectError::DeviceNotFound => Joy2Error::DeviceNotFound(id.to_string()),
+                    MockConnectError::AdapterUnavailable => Joy2Error::AdapterUnavailable,
+                    MockConnectError::PermissionDenied => Joy2Error::PermissionDenied,
+                };
+                return Err(err);
+            }
+            Ok(Box::new(FallbackMockConnection {
+                state: Arc::clone(&self.state),
+                connected: true,
+            }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::transport::BleConnection for FallbackMockConnection {
+        async fn discover_gatt(&mut self) -> Result<GattProfile, Joy2Error> {
+            if !self.connected {
+                return Err(Joy2Error::Disconnected("mock connection closed".into()));
+            }
+            Ok(GattProfile {
+                services: vec![crate::transport::ServiceInfo {
+                    uuid: PRIMARY_SERVICE,
+                    primary: true,
+                    characteristics: vec![crate::transport::CharacteristicInfo {
+                        uuid: joy2_protocol::uuid::INPUT_JOYCON2_L,
+                        service_uuid: PRIMARY_SERVICE,
+                        properties: CharProperties::NOTIFY,
+                    }],
+                }],
+            })
+        }
+
+        async fn subscribe(&mut self, _char_uuid: Uuid) -> Result<(), Joy2Error> {
+            if !self.connected {
+                return Err(Joy2Error::Disconnected("mock connection closed".into()));
+            }
+            Ok(())
+        }
+
+        async fn notifications(
+            &mut self,
+        ) -> Result<crate::transport::NotificationStream, Joy2Error> {
+            if !self.connected {
+                return Err(Joy2Error::Disconnected("mock connection closed".into()));
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            *self.state.live_tx.lock().expect("live_tx mutex poisoned") = Some(tx);
+            Ok(Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|pkt| (pkt, rx))
+            })))
+        }
+
+        async fn write(
+            &mut self,
+            _char_uuid: Uuid,
+            _data: &[u8],
+            _mode: crate::transport::WriteMode,
+        ) -> Result<(), Joy2Error> {
+            if !self.connected {
+                return Err(Joy2Error::Disconnected("mock connection closed".into()));
+            }
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> Result<(), Joy2Error> {
+            self.connected = false;
+            self.state
+                .available_for_connect
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            *self.state.live_tx.lock().expect("live_tx mutex poisoned") = None;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_reconnect_falls_back_to_scan_when_direct_connect_returns_device_not_found() {
+        let transport = FallbackMockTransport::new("jc2l-fallback");
+        let manager = Joy2Manager::with_transport(transport.clone())
+            .with_min_connect_cooldown(Duration::ZERO);
+
+        let mut policy = crate::controller::ReconnectPolicy::auto();
+        assert!(!policy.scan_before_connect);
+        policy.initial_delay = Duration::from_millis(20);
+        policy.max_delay = Duration::from_millis(40);
+        policy.min_cooldown = Duration::from_millis(20);
+        policy.scan_window = Duration::from_millis(200);
+        let cfg = ControllerConfig::default().with_reconnect_policy(policy);
+
+        let target_id = DeviceId("jc2l-fallback".into());
+        let (controller, mut events) = manager.connect_with_events(&target_id, cfg).await.unwrap();
+
+        // Synchronize actor startup so notifications() is registered before dropping the link.
+        let _ = controller.export_profile(false).await.unwrap();
+
+        transport.drop_connection();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match events.recv().await {
+                    Ok(ControllerEvent::ConnectionStateChanged {
+                        to: ConnectionState::Connected,
+                        ..
+                    }) => break,
+                    Ok(_) => {}
+                    Err(e) => panic!("event stream closed unexpectedly: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for fallback-to-scan reconnection");
+
+        assert_eq!(
+            controller.snapshot().connection_state,
+            ConnectionState::Connected
+        );
+        assert!(
+            transport
+                .state
+                .direct_failures
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 1
+        );
+        assert!(
+            transport
+                .state
+                .discover_stream_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 1
+        );
+        assert!(
+            transport
+                .state
+                .stop_scan_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 1
+        );
+        assert!(
+            transport
+                .state
+                .connect_attempts
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 3
+        );
+
+        controller.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_device_skips_scan_on_fatal_error_zero_window_and_reports_timeout() {
+        let target_id = DeviceId("jc2l-edge".into());
+        let transport = FallbackMockTransport::new("jc2l-edge");
+        transport.drop_connection();
+        let mut scanner = transport.scanner().await.unwrap();
+
+        // AdapterUnavailable must not trigger a fallback scan.
+        *transport
+            .state
+            .unavailable_error
+            .lock()
+            .expect("unavailable_error mutex poisoned") = MockConnectError::AdapterUnavailable;
+        let err =
+            match reconnect_device(&mut scanner, &target_id, false, Duration::from_millis(100))
+                .await
+            {
+                Ok(_) => panic!("expected AdapterUnavailable error"),
+                Err(e) => e,
+            };
+        assert!(matches!(err, Joy2Error::AdapterUnavailable));
+        assert_eq!(
+            transport
+                .state
+                .discover_stream_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // PermissionDenied must not trigger a fallback scan.
+        *transport
+            .state
+            .unavailable_error
+            .lock()
+            .expect("unavailable_error mutex poisoned") = MockConnectError::PermissionDenied;
+        let err =
+            match reconnect_device(&mut scanner, &target_id, false, Duration::from_millis(100))
+                .await
+            {
+                Ok(_) => panic!("expected PermissionDenied error"),
+                Err(e) => e,
+            };
+        assert!(matches!(err, Joy2Error::PermissionDenied));
+        assert_eq!(
+            transport
+                .state
+                .discover_stream_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // Zero scan_window must return the direct error without scanning.
+        *transport
+            .state
+            .unavailable_error
+            .lock()
+            .expect("unavailable_error mutex poisoned") = MockConnectError::DeviceNotFound;
+        let err = match reconnect_device(&mut scanner, &target_id, false, Duration::ZERO).await {
+            Ok(_) => panic!("expected DeviceNotFound error"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, Joy2Error::DeviceNotFound(_)));
+        assert_eq!(
+            transport
+                .state
+                .discover_stream_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // Recoverable error + non-zero window + device absent from scan returns Timeout with context.
+        transport
+            .state
+            .rediscover_on_scan
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let err = match reconnect_device(&mut scanner, &target_id, false, Duration::from_millis(50))
+            .await
+        {
+            Ok(_) => panic!("expected Timeout error"),
+            Err(e) => e,
+        };
+        match err {
+            Joy2Error::Timeout(msg) => {
+                assert!(msg.contains("reconnect fallback scan timed out waiting for"));
+                assert!(msg.contains("jc2l-edge"));
+                assert!(msg.contains("initial connect error:"));
+            }
+            other => panic!("expected Timeout error, got {other:?}"),
+        }
+        assert_eq!(
+            transport
+                .state
+                .discover_stream_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            transport
+                .state
+                .stop_scan_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 }

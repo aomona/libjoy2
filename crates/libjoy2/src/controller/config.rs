@@ -204,10 +204,16 @@ pub struct ReconnectPolicy {
     pub min_cooldown: Duration,
     /// When `true`, scans for an advertisement from this peripheral before calling `connect()`,
     /// letting sleeping bonded controllers wake on any button press rather than failing direct connects.
+    ///
+    /// When `false`, reconnect attempts try direct `connect()` first and, if it fails with a
+    /// recoverable error (for example when macOS CoreBluetooth evicts a disconnected peripheral
+    /// handle), automatically fall back to scanning for up to [`ReconnectPolicy::scan_window`]
+    /// before retrying `connect()`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub scan_before_connect: bool,
-    /// Maximum BLE scan window per wake-wait reconnect cycle when [`ReconnectPolicy::scan_before_connect`]
-    /// is enabled (default `10 s`).
+    /// Maximum BLE scan window per reconnect cycle, used both for wake-wait scans when
+    /// [`ReconnectPolicy::scan_before_connect`] is `true` and for automatic fallback scans when
+    /// direct reconnect fails while `scan_before_connect` is `false` (default `10 s`).
     #[cfg_attr(feature = "serde", serde(default = "default_reconnect_scan_window"))]
     pub scan_window: Duration,
 }
@@ -229,6 +235,11 @@ impl Default for ReconnectPolicy {
 
 impl ReconnectPolicy {
     /// Returns a policy with automatic exponential-backoff reconnection enabled.
+    ///
+    /// Leaves [`ReconnectPolicy::scan_before_connect`] as `false` so direct `connect()` is
+    /// attempted first, while still falling back automatically to a BLE scan (up to
+    /// [`ReconnectPolicy::scan_window`]) if direct reconnect fails with a recoverable error
+    /// (such as macOS CoreBluetooth invalidating the peripheral handle after disconnect).
     #[must_use]
     pub fn auto() -> Self {
         Self {

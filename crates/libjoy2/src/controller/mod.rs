@@ -20,7 +20,7 @@ use actor::{ActorCommand, run_controller_actor};
 pub(crate) use actor::{ReconnectFn, activate_feature_mask_on_conn};
 use joy2_input::{
     DecodedInputReport, FactoryDeviceInfo, FactoryStickCalibration, InputEvent, InputPipeline,
-    InputSnapshot, PowerInfo, SpiFlashResponse, StickCalibration, StickSide,
+    InputPipelineConfig, InputSnapshot, PowerInfo, SpiFlashResponse, StickCalibration, StickSide,
 };
 #[cfg(feature = "nfc")]
 use joy2_protocol::NfcProcessorState;
@@ -727,6 +727,24 @@ impl Controller {
             .send(ActorCommand::RecenterImu)
             .await
             .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))
+    }
+
+    /// Updates the active [`InputPipelineConfig`] at runtime without disconnecting BLE.
+    ///
+    /// Previously applied factory stick calibrations and learned IMU bias are preserved when the
+    /// stick calibration fields are left at [`StickCalibration::default`].
+    pub async fn update_input_config(&self, config: InputPipelineConfig) -> Result<(), Joy2Error> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::UpdateInputConfig {
+                config,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| Joy2Error::Disconnected("controller actor dropped reply".into()))
     }
 
     /// Exports the controller's active calibration and configuration profile, optionally fetching

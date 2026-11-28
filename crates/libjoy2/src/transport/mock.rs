@@ -45,6 +45,7 @@ pub struct ReplayTransport {
     bond_controller_addr: Option<BtAddress>,
     discoverable: Arc<AtomicBool>,
     discover_delay: Duration,
+    fail_writes_disconnected: Arc<AtomicBool>,
 }
 
 impl ReplayTransport {
@@ -78,6 +79,7 @@ impl ReplayTransport {
             bond_controller_addr: None,
             discoverable: Arc::new(AtomicBool::new(true)),
             discover_delay: Duration::ZERO,
+            fail_writes_disconnected: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -85,6 +87,13 @@ impl ReplayTransport {
     /// button-wake advertising).
     pub fn set_advertising(&self, enabled: bool) {
         self.discoverable.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Toggles simulated link loss on GATT writes (and [`BleConnection::is_connected`]) while
+    /// keeping any active mock notification stream open.
+    pub fn set_write_disconnected(&self, disconnected: bool) {
+        self.fail_writes_disconnected
+            .store(disconnected, Ordering::SeqCst);
     }
 
     /// Drops all active notification senders, simulating an unexpected BLE disconnect.
@@ -221,6 +230,7 @@ impl ReplayTransport {
             bond_controller_addr: self.bond_controller_addr,
             spi_tx: Arc::new(Mutex::new(None)),
             connected: true,
+            fail_writes_disconnected: Arc::clone(&self.fail_writes_disconnected),
         }
     }
 }
@@ -410,6 +420,7 @@ pub struct ReplayConnection {
     bond_controller_addr: Option<BtAddress>,
     spi_tx: LiveTxSlot,
     connected: bool,
+    fail_writes_disconnected: Arc<AtomicBool>,
 }
 
 impl ReplayConnection {
@@ -529,7 +540,7 @@ impl BleConnection for ReplayConnection {
         data: &[u8],
         mode: WriteMode,
     ) -> Result<(), Joy2Error> {
-        if !self.connected {
+        if !self.connected || self.fail_writes_disconnected.load(Ordering::SeqCst) {
             return Err(Joy2Error::Disconnected("replay connection closed".into()));
         }
         self.writes
@@ -601,6 +612,10 @@ impl BleConnection for ReplayConnection {
             }
         }
         Ok(())
+    }
+
+    async fn is_connected(&self) -> Result<bool, Joy2Error> {
+        Ok(self.connected && !self.fail_writes_disconnected.load(Ordering::SeqCst))
     }
 
     async fn disconnect(&mut self) -> Result<(), Joy2Error> {

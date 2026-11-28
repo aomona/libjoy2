@@ -87,6 +87,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = ControllerConfig::default()
         .with_orientation(Orientation::Vertical)
         .with_all_sensors()
+        // Recommended for desktop tools: set LED 1 with periodic keepalive refreshes so idle controllers stay awake.
+        .with_keepalive(PlayerLedMask::LED_1, Duration::from_secs(30))
         .with_chord_rule(ChordRule {
             id: 1,
             modifiers: Buttons::ZL,
@@ -99,7 +101,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!("Connected immediately to {} [{}]", target.id, controller.kind());
     let _ = controller.apply_factory_stick_calibration().await;
-    controller.set_player_led_mask(PlayerLedMask::LED_1).await?;
 
     while let Ok(ev) = events.recv().await {
         if let ControllerEvent::Input(InputEvent::ChordTriggered(chord)) = ev {
