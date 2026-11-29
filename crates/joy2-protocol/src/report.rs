@@ -454,10 +454,10 @@ fn decode_jc2l_extra_byte(b: u8) -> Buttons {
         out |= Buttons::CAPTURE;
     }
     if b & 0x40 != 0 {
-        out |= Buttons::SL;
+        out |= Buttons::SR;
     }
     if b & 0x80 != 0 {
-        out |= Buttons::SR;
+        out |= Buttons::SL;
     }
     out
 }
@@ -722,7 +722,7 @@ mod tests {
         jc_l[0] = 2;
         jc_l[1] = 0x0c; // battery level 3
         jc_l[2] = 0x28; // ZL (0x20) + DpadUp (0x08)
-        jc_l[3] = 0xC1; // SL (0x40) + SR (0x80) + Capture (0x01)
+        jc_l[3] = 0xC1; // SR (0x40) + SL (0x80) + Capture (0x01)
         jc_l[5..8].copy_from_slice(&[0xd3, 0xe7, 0x85]);
         jc_l[8] = 0x30; // idle sensor flag
         let decoded_l = decode_input_report(INPUT_JOYCON2_L, DeviceKind::Unknown, &jc_l).unwrap();
@@ -737,6 +737,13 @@ mod tests {
         assert_eq!(decoded_l.sensor_flags, 0x30);
         assert!(decoded_l.mouse.is_none());
         assert!(decoded_l.motion.is_none());
+
+        let mut jc_l_sr = [0u8; MIN_JOYCON2_REPORT_LEN];
+        jc_l_sr[3] = 0x40;
+        assert_eq!(decode_joycon2_left(&jc_l_sr).unwrap().buttons, Buttons::SR);
+        let mut jc_l_sl = [0u8; MIN_JOYCON2_REPORT_LEN];
+        jc_l_sl[3] = 0x80;
+        assert_eq!(decode_joycon2_left(&jc_l_sl).unwrap().buttons, Buttons::SL);
 
         let mut jc_r = [0u8; 63];
         jc_r[0] = 3;
@@ -753,6 +760,13 @@ mod tests {
         assert_eq!(decoded_r.sensor_flags, 0x30);
         assert!(decoded_r.mouse.is_none());
         assert!(decoded_r.motion.is_none());
+
+        let mut jc_r_sl = [0u8; MIN_JOYCON2_REPORT_LEN];
+        jc_r_sl[3] = 0x40;
+        assert_eq!(decode_joycon2_right(&jc_r_sl).unwrap().buttons, Buttons::SL);
+        let mut jc_r_sr = [0u8; MIN_JOYCON2_REPORT_LEN];
+        jc_r_sr[3] = 0x80;
+        assert_eq!(decode_joycon2_right(&jc_r_sr).unwrap().buttons, Buttons::SR);
     }
 
     #[test]

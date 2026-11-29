@@ -87,7 +87,7 @@ Switch 2 コントローラー（Joy-Con 2 / JoyCon2・Pro Controller 2）の BL
 
 - **最小長**: 8 bytes（実機通知は 63 bytes）
 - **Byte `0x02`**: `0x01=DpadDown`, `0x02=DpadRight`, `0x04=DpadLeft`, `0x08=DpadUp`, `0x10=L`, `0x20=ZL`, `0x40=Minus`, `0x80=L3`
-- **Byte `0x03`**: `0x01=Capture`, `0x40=SL`, `0x80=SR`（※ `SL`/`SR` は `joy2-cli monitor` で実機押し分け最終確認可）
+- **Byte `0x03`**: `0x01=Capture`, `0x40=SR`, `0x80=SL`（実機確認済み）
 - **Byte `0x04`**: `0x07`（固定ステータス）
 - **Bytes `0x05..=0x07`**: Left Stick（12-bit packed、縦持ち基準で `+X`=右 / `+Y`=上、実測稼働域 `X=[793..3252]`, `Y=[900..3352]`）
 
@@ -370,7 +370,8 @@ Step 1-1 で `joy2-cli` をビルドした直後、以下の順で **Joy-Con 2 (
   - [x] 無操作（Idle）状態・全 12 ボタン・右スティック 4 方向＆1 周回しを `captures/jc2r.jsonl` にて採取・確定
 - [x] **Pro Controller 2**:
   - [x] 無操作（Idle）状態・20 ボタン（GL/GR 含む）・左右スティック 4 方向＆1 周回しを `captures/procon2.jsonl` にて採取・確定
-  - [ ] ProCon 2 の `C` ボタン（`0x04.bit4 = 0x10` 想定）と Joy-Con 2 の `SL`/`SR` 左右識別を `joy2-cli monitor` で実機押し分け確認
+  - [x] Joy-Con 2 (L) の `SL`/`SR` 左右識別（`0x40=SR`, `0x80=SL`）を実機確認済み
+  - [ ] ProCon 2 の `C` ボタン（`0x04.bit4 = 0x10` 想定）と Joy-Con 2 (R) の `SL`/`SR` 左右識別を `joy2-cli monitor` で実機押し分け確認
 
 ### 7.3 Phase 2 検証チェックリスト（Step 2-1 〜 Step 2-2）
 - [x] Feature Enable コマンド (`0C 91 ... FF`) 送信と IMU / センサーアクティブフラグ (`0x30` → `0x38`) の確認（全 3 機種）
