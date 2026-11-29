@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "joy2-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "futures",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "joy2-input"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bitflags",
  "joy2-protocol",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "joy2-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bitflags",
  "hex",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "libjoy2"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bitflags",
